@@ -1,0 +1,266 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.bosonnetwork</groupId>
+        <artifactId>boson-parent</artifactId>
+        <version>3.2.2-SNAPSHOT</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>io.bosonnetwork</groupId>
+    <artifactId>boson-channel</artifactId>
+    <version>3.2.2-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>Boson Channel</name>
+    <description>
+        End-to-end encrypted peer-to-peer QUIC-over-ICE data channel client for the Boson network.
+    </description>
+    <url>https://github.com/bosonnetwork/Boson.Channel</url>
+
+    <properties>
+        <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
+             (see the `nullaway` profile in boson-parent); this narrows the checked packages. -->
+        <nullaway.annotatedPackages>io.bosonnetwork.channel</nullaway.annotatedPackages>
+        <boson-quiche.version>0.30.1.2-SNAPSHOT</boson-quiche.version>
+        <boson-ice.version>0.4.3.1-SNAPSHOT</boson-ice.version>
+    </properties>
+
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://github.com/bosonnetwork/Boson.Channel/blob/master/LICENSE</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>boson-network-dev</id>
+            <name>Boson Network</name>
+            <email>support@bosonnetwork.io</email>
+            <organization>BosonNetwork</organization>
+            <organizationUrl>https://github.com/bosonnetwork</organizationUrl>
+            <roles>
+                <role>architect</role>
+                <role>developer</role>
+            </roles>
+            <properties>
+                <picUrl>https://avatars.githubusercontent.com/u/152134507</picUrl>
+            </properties>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:git@github.com:bosonnetwork/Boson.Channel.git</connection>
+        <developerConnection>scm:git:git@github.com:bosonnetwork/Boson.Channel.git</developerConnection>
+        <url>git@github.com:bosonnetwork/Boson.Channel.git</url>
+    </scm>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>io.bosonnetwork</groupId>
+                <artifactId>boson-dependencies</artifactId>
+                <version>3.2.2-SNAPSHOT</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.bosonnetwork</groupId>
+            <artifactId>boson-api</artifactId>
+        </dependency>
+
+        <!-- API-only native binding dependencies; desktop apps add *-native classifiers,
+             Android apps add *-android AARs. -->
+        <dependency>
+            <groupId>io.bosonnetwork</groupId>
+            <artifactId>boson-quiche</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.bosonnetwork</groupId>
+            <artifactId>boson-ice</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-core</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-resolver-dns</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-cbor</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Test dependencies -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-gpg-plugin</artifactId>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>-Xcheck:jni</argLine>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <profile>
+            <id>native-test-macos-arm64</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                    <arch>aarch64</arch>
+                </os>
+                <property>
+                    <name>maven.test.skip</name>
+                    <value>!true</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <version>${boson-quiche.version}</version>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <version>${boson-ice.version}</version>
+                    <classifier>macos-aarch64</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>native-test-linux-amd64</id>
+            <activation>
+                <os>
+                    <name>Linux</name>
+                    <arch>amd64</arch>
+                </os>
+                <property>
+                    <name>maven.test.skip</name>
+                    <value>!true</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <version>${boson-quiche.version}</version>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <version>${boson-ice.version}</version>
+                    <classifier>linux-x86_64</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>native-test-linux-arm64</id>
+            <activation>
+                <os>
+                    <name>Linux</name>
+                    <arch>aarch64</arch>
+                </os>
+                <property>
+                    <name>maven.test.skip</name>
+                    <value>!true</value>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-quiche-native</artifactId>
+                    <version>${boson-quiche.version}</version>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.bosonnetwork</groupId>
+                    <artifactId>boson-ice-native</artifactId>
+                    <version>${boson-ice.version}</version>
+                    <classifier>linux-aarch64</classifier>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
+</project>

@@ -1,0 +1,334 @@
+/*
+ * Copyright (c) 2026 bosonnetwork.io
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+package io.bosonnetwork.channel;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
+
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import io.bosonnetwork.Id;
+import io.bosonnetwork.Identity;
+import io.bosonnetwork.Node;
+import io.bosonnetwork.Subscription;
+import io.bosonnetwork.Value;
+import io.bosonnetwork.crypto.CryptoBox;
+import io.bosonnetwork.crypto.CryptoException;
+import io.bosonnetwork.crypto.CryptoIdentity;
+import io.bosonnetwork.crypto.Hash;
+import io.bosonnetwork.crypto.Signature;
+
+/**
+ * Reference {@link SignalingChannel} backed by Boson DHT encrypted mutable values and
+ * {@link Node#subscribeValue}.
+ *
+ * <p>For each ordered pair {@code (senderId, receiverId)}, both endpoints deterministically derive
+ * a private directional Ed25519 slot keypair from their Curve25519 Diffie-Hellman shared secret
+ * using {@link Identity#encrypt(Id, byte[], byte[])}. Because DHT mutable values overwrite by
+ * sequence number rather than queuing, this adapter automatically merges cumulative candidate
+ * snapshots for active OFFER/ANSWER sessions so late-arriving trickled candidates never drop
+ * earlier candidates or credentials, while staying strictly within the 808-byte encrypted DHT
+ * plaintext budget.
+ *
+ * <p>Call {@link #subscribePeer(Id)} for each peer from whom incoming offers or answers are
+ * expected.
+ */
+public final class DhtSignalingChannel implements SignalingChannel, AutoCloseable {
+	private static final Logger log = LoggerFactory.getLogger(DhtSignalingChannel.class);
+
+	private static final byte[] SLOT_NONCE_PREFIX = "boson:channel:dht-slot-nonce:v1:".getBytes(StandardCharsets.US_ASCII);
+	private static final byte[] SLOT_PLAINTEXT = "boson:channel:dht-slot:v1".getBytes(StandardCharsets.US_ASCII);
+	private static final int MAX_PLAINTEXT_BYTES = Value.MAX_ENCRYPTED_DATA_BYTES - CryptoBox.MAC_BYTES;
+
+	private final Node node;
+	private final Identity localIdentity;
+	private final List<BiConsumer<Id, SignalMessage>> listeners = new CopyOnWriteArrayList<>();
+	private final Map<Id, OutboundSlot> outboundSlots = new ConcurrentHashMap<>();
+	private final Map<Id, Subscription> subscriptions = new ConcurrentHashMap<>();
+	private volatile boolean closed;
+
+	/**
+	 * Creates a DHT signaling adapter using {@code node} both as DHT transport and local identity.
+	 *
+	 * @param node running Boson DHT node ({@code KadNode} or {@code HiggsNode})
+	 */
+	public DhtSignalingChannel(Node node) {
+		this(node, node);
+	}
+
+	/**
+	 * Creates a DHT signaling adapter using {@code node} for DHT storage/subscriptions and
+	 * {@code localIdentity} for DH slot derivation and end-to-end encryption.
+	 *
+	 * @param node          running Boson DHT node
+	 * @param localIdentity local peer identity
+	 */
+	public DhtSignalingChannel(Node node, Identity localIdentity) {
+		this.node = Objects.requireNonNull(node, "node");
+		this.localIdentity = Objects.requireNonNull(localIdentity, "localIdentity");
+	}
+
+	/**
+	 * Derives the deterministic directional slot keypair for signaling from {@code senderId}
+	 * to {@code receiverId}. Both endpoints compute the exact same keypair.
+	 *
+	 * @param localIdentity local endpoint identity (either {@code senderId} or {@code receiverId})
+	 * @param remotePeerId  remote endpoint id
+	 * @param senderId      direction sender id
+	 * @param receiverId    direction receiver id
+	 * @return directional Ed25519 slot keypair
+	 */
+	static Signature.KeyPair deriveSlotKeyPair(Identity localIdentity, Id remotePeerId,
+			Id senderId, Id receiverId) {
+		MessageDigest nonceSha = Hash.sha256();
+		nonceSha.update(SLOT_NONCE_PREFIX);
+		nonceSha.update(senderId.bytesUnsafe());
+		nonceSha.update(receiverId.bytesUnsafe());
+		byte[] nonceFull = nonceSha.digest();
+		byte[] nonce = Arrays.copyOf(nonceFull, Value.NONCE_BYTES);
+
+		byte[] ciphertext;
+		try {
+			ciphertext = localIdentity.encrypt(remotePeerId, nonce, SLOT_PLAINTEXT);
+		} catch (CryptoException e) {
+			throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+					"Failed to derive DHT signaling slot for peer " + remotePeerId, e);
+		}
+		byte[] seed = Hash.sha256(ciphertext);
+		return Signature.KeyPair.fromSeed(seed);
+	}
+
+	/**
+	 * Subscribes to incoming DHT signaling updates from {@code remotePeerId}.
+	 * Calling this method for an already-subscribed peer returns immediately.
+	 *
+	 * @param remotePeerId remote peer id to watch for offers, answers, and candidates
+	 * @return a future completing when the DHT subscription is established
+	 */
+	public CompletableFuture<Void> subscribePeer(Id remotePeerId) {
+		Objects.requireNonNull(remotePeerId, "remotePeerId");
+		if (closed) {
+			return CompletableFuture.failedFuture(new ChannelException(
+					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+		}
+		if (subscriptions.containsKey(remotePeerId)) {
+			return CompletableFuture.completedFuture(null);
+		}
+		Signature.KeyPair inboundSlot = deriveSlotKeyPair(
+				localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
+		Id slotId = Id.of(inboundSlot.publicKey().bytes());
+
+		return node.subscribeValue(slotId, value -> onInboundValue(remotePeerId, value))
+				.thenAccept(sub -> {
+					if (closed) {
+						sub.cancel();
+						return;
+					}
+					Subscription existing = subscriptions.putIfAbsent(remotePeerId, sub);
+					if (existing != null) {
+						sub.cancel();
+					}
+				});
+	}
+
+	/**
+	 * Cancels the DHT subscription for {@code remotePeerId}, if active.
+	 *
+	 * @param remotePeerId remote peer id
+	 */
+	public void unsubscribePeer(Id remotePeerId) {
+		Subscription sub = subscriptions.remove(remotePeerId);
+		if (sub != null) {
+			sub.cancel();
+		}
+	}
+
+	@Override
+	public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+		Objects.requireNonNull(remotePeerId, "remotePeerId");
+		Objects.requireNonNull(message, "message");
+		if (closed) {
+			return CompletableFuture.failedFuture(new ChannelException(
+					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+		}
+
+		// Ensure we are subscribed to the remote peer's return slot when sending an offer/answer.
+		if (!subscriptions.containsKey(remotePeerId)) {
+			subscribePeer(remotePeerId).exceptionally(err -> {
+				log.debug("Background peer subscription for {} failed: {}", remotePeerId, err.getMessage());
+				return null;
+			});
+		}
+
+		OutboundSlot slot = outboundSlots.computeIfAbsent(remotePeerId, id -> new OutboundSlot(
+				new CryptoIdentity(deriveSlotKeyPair(localIdentity, id, localIdentity.getId(), id))));
+
+		Value value;
+		synchronized (slot) {
+			SignalMessage snapshot = slot.mergeForSnapshot(message);
+			byte[] encoded = encodeFittingBudget(snapshot);
+			int seq = slot.nextSequence++;
+			value = Value.encryptedBuilder()
+					.identity(slot.identity)
+					.recipient(remotePeerId)
+					.sequenceNumber(seq)
+					.data(encoded)
+					.build();
+		}
+
+		return node.storeValue(value).thenApply(ignored -> null);
+	}
+
+	@Override
+	public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+		Objects.requireNonNull(listener, "listener");
+		listeners.add(listener);
+		return () -> listeners.remove(listener);
+	}
+
+	@Override
+	public void close() {
+		closed = true;
+		for (Subscription sub : subscriptions.values()) {
+			sub.cancel();
+		}
+		subscriptions.clear();
+		outboundSlots.clear();
+		listeners.clear();
+	}
+
+	private void onInboundValue(Id remotePeerId, Value value) {
+		if (closed || !value.isEncrypted()) {
+			return;
+		}
+		try {
+			byte[] plain = value.decryptData(localIdentity);
+			SignalMessage message = SignalCodec.decode(plain);
+			for (BiConsumer<Id, SignalMessage> listener : listeners) {
+				try {
+					listener.accept(remotePeerId, message);
+				} catch (RuntimeException e) {
+					log.warn("Signaling listener threw exception for peer {}", remotePeerId, e);
+				}
+			}
+		} catch (Exception e) {
+			log.debug("Ignoring unreadable DHT signaling value from {}: {}", remotePeerId, e.getMessage());
+		}
+	}
+
+	static byte[] encodeFittingBudget(SignalMessage message) {
+		byte[] encoded = SignalCodec.encode(message);
+		if (encoded.length <= MAX_PLAINTEXT_BYTES) {
+			return encoded;
+		}
+		// Trim lowest-priority candidates until the cumulative snapshot fits the DHT ceiling.
+		List<SignalCandidate> trimmed = new ArrayList<>(message.getCandidates());
+		trimmed.sort((a, b) -> Long.compare(b.getPriority(), a.getPriority()));
+		while (!trimmed.isEmpty()) {
+			trimmed.remove(trimmed.size() - 1);
+			SignalMessage.Builder b = SignalMessage.builder(message.getType(), message.getSessionId())
+					.version(message.getVersion())
+					.candidates(trimmed)
+					.endOfCandidates(message.isEndOfCandidates())
+					.alpn(message.getAlpn())
+					.tieBreaker(message.getTieBreaker())
+					.reasonCode(message.getReasonCode());
+			if (message.getIceUfrag() != null && message.getIcePassword() != null) {
+				b.iceCredentials(message.getIceUfrag(), message.getIcePassword());
+			}
+			if (message.getCertFingerprint() != null) {
+				b.certFingerprint(message.getCertFingerprint());
+			}
+			encoded = SignalCodec.encode(b.build());
+			if (encoded.length <= MAX_PLAINTEXT_BYTES) {
+				return encoded;
+			}
+		}
+		throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+				"Signaling message exceeds DHT encrypted plaintext ceiling (" + MAX_PLAINTEXT_BYTES + " bytes)");
+	}
+
+	private static final class OutboundSlot {
+		final Identity identity;
+		int nextSequence;
+		byte @Nullable [] activeSessionId;
+		@Nullable SignalMessage baseSessionMessage;
+		final Set<SignalCandidate> accumulatedCandidates = new LinkedHashSet<>();
+		boolean endOfCandidates;
+
+		OutboundSlot(Identity identity) {
+			this.identity = identity;
+		}
+
+		SignalMessage mergeForSnapshot(SignalMessage incoming) {
+			if (incoming.getType() == SignalType.CLOSE) {
+				activeSessionId = null;
+				baseSessionMessage = null;
+				accumulatedCandidates.clear();
+				endOfCandidates = false;
+				return incoming;
+			}
+			if (incoming.getType() == SignalType.OFFER || incoming.getType() == SignalType.ANSWER) {
+				activeSessionId = incoming.getSessionId();
+				baseSessionMessage = incoming;
+				accumulatedCandidates.clear();
+				accumulatedCandidates.addAll(incoming.getCandidates());
+				endOfCandidates = incoming.isEndOfCandidates();
+				return incoming;
+			}
+			// CANDIDATES update: coalesce with active OFFER/ANSWER snapshot so overwrite keeps credentials+candidates.
+			if (baseSessionMessage != null && activeSessionId != null
+					&& Arrays.equals(activeSessionId, incoming.getSessionId())) {
+				accumulatedCandidates.addAll(incoming.getCandidates());
+				endOfCandidates = endOfCandidates || incoming.isEndOfCandidates();
+				SignalMessage.Builder b = SignalMessage.builder(baseSessionMessage.getType(), activeSessionId)
+						.version(baseSessionMessage.getVersion())
+						.candidates(new ArrayList<>(accumulatedCandidates))
+						.endOfCandidates(endOfCandidates)
+						.alpn(baseSessionMessage.getAlpn())
+						.tieBreaker(baseSessionMessage.getTieBreaker());
+				if (baseSessionMessage.getIceUfrag() != null && baseSessionMessage.getIcePassword() != null) {
+					b.iceCredentials(baseSessionMessage.getIceUfrag(), baseSessionMessage.getIcePassword());
+				}
+				if (baseSessionMessage.getCertFingerprint() != null) {
+					b.certFingerprint(baseSessionMessage.getCertFingerprint());
+				}
+				return b.build();
+			}
+			return incoming;
+		}
+	}
+}
