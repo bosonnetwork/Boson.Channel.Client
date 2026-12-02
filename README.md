@@ -72,14 +72,14 @@ must include the matching native runtime artifacts for their target platform.
      macos-aarch64, linux-x86_64, linux-aarch64, windows-x86_64, windows-aarch64 -->
 <dependency>
     <groupId>io.bosonnetwork</groupId>
-    <artifactId>boson-quiche</artifactId>
+    <artifactId>boson-quiche-native</artifactId>
     <version>0.30.1.2-SNAPSHOT</version>
     <classifier>linux-x86_64</classifier>
     <scope>runtime</scope>
 </dependency>
 <dependency>
     <groupId>io.bosonnetwork</groupId>
-    <artifactId>boson-ice</artifactId>
+    <artifactId>boson-ice-native</artifactId>
     <version>0.4.3.1-SNAPSHOT</version>
     <classifier>linux-x86_64</classifier>
     <scope>runtime</scope>
