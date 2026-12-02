@@ -20,7 +20,7 @@
     <description>
         End-to-end encrypted peer-to-peer QUIC-over-ICE data channel client for the Boson network.
     </description>
-    <url>https://github.com/bosonnetwork/Boson.Channel</url>
+    <url>https://github.com/bosonnetwork/Boson.Channel.Client</url>
 
     <properties>
         <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
@@ -33,7 +33,7 @@
     <licenses>
         <license>
             <name>MIT License</name>
-            <url>https://github.com/bosonnetwork/Boson.Channel/blob/master/LICENSE</url>
+            <url>https://github.com/bosonnetwork/Boson.Channel.Client/blob/master/LICENSE</url>
             <distribution>repo</distribution>
         </license>
     </licenses>
@@ -56,9 +56,9 @@
     </developers>
 
     <scm>
-        <connection>scm:git:git@github.com:bosonnetwork/Boson.Channel.git</connection>
-        <developerConnection>scm:git:git@github.com:bosonnetwork/Boson.Channel.git</developerConnection>
-        <url>git@github.com:bosonnetwork/Boson.Channel.git</url>
+        <connection>scm:git:git@github.com:bosonnetwork/Boson.Channel.Client.git</connection>
+        <developerConnection>scm:git:git@github.com:bosonnetwork/Boson.Channel.Client.git</developerConnection>
+        <url>git@github.com:bosonnetwork/Boson.Channel.Client.git</url>
     </scm>
 
     <dependencyManagement>
