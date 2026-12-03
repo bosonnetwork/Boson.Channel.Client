@@ -1299,6 +1299,149 @@ class PeerChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void promotedOfferHonorsCloseDuringHandlerAndRejectionSendThrowReleasesReservation() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+
+		// 1. CLOSE arriving while a promoted queued offer is inside incomingHandler cancels it and releases reservation.
+		List<BiConsumer<Id, SignalMessage>> bobSinks = new CopyOnWriteArrayList<>();
+		CountDownLatch bobSentOutboundOffer = new CountDownLatch(1);
+		SignalingChannel manualSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				if (message.getType() == SignalType.OFFER) {
+					bobSentOutboundOffer.countDown();
+				}
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				bobSinks.add(listener);
+				return () -> bobSinks.remove(listener);
+			}
+		};
+
+		byte[] sid1 = new byte[SignalMessage.SESSION_ID_BYTES];
+		Arrays.fill(sid1, (byte) 0x31);
+		byte[] sid2 = new byte[SignalMessage.SESSION_ID_BYTES];
+		Arrays.fill(sid2, (byte) 0x32);
+		byte[] fp = new byte[SignalMessage.FINGERPRINT_BYTES];
+		Arrays.fill(fp, (byte) 0x44);
+
+		CountDownLatch offer2InHandler = new CountDownLatch(1);
+		CountDownLatch releaseOffer2Handler = new CountDownLatch(1);
+		AtomicInteger offer2ClosedCallbacks = new AtomicInteger();
+
+		try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, manualSig)
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					if (Arrays.equals(sid2, offer.getSessionId())) {
+						offer2InHandler.countDown();
+						try {
+							releaseOffer2Handler.await(5, TimeUnit.SECONDS);
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+						}
+						return new PeerChannelListener() {
+							@Override
+							public void onClosed(PeerChannel channel, Throwable cause) {
+								offer2ClosedCallbacks.incrementAndGet();
+							}
+						};
+					}
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+
+			BiConsumer<Id, SignalMessage> sink = bobSinks.get(0);
+			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, sid1)
+					.iceCredentials("ufrag1", "password1111111111111111")
+					.certFingerprint(fp)
+					.tieBreaker(10L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+			SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, sid2)
+					.iceCredentials("ufrag2", "password2222222222222222")
+					.certFingerprint(fp)
+					.tieBreaker(20L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+
+			// Admit offer1, queue offer2 behind it, then cancel offer1 so offer2 is promoted.
+			sink.accept(aliceId, offer1);
+			assertEquals(1, bobMgr.getActiveChannels().size());
+			sink.accept(aliceId, offer2);
+
+			// Deliver CLOSE(sid1) asynchronously so offer2's blocking incomingHandler runs off the test thread.
+			CompletableFuture<Void> close1 = CompletableFuture.runAsync(() ->
+					sink.accept(aliceId, SignalMessage.builder(SignalType.CLOSE, sid1).reasonCode(0).build()));
+			assertTrue(offer2InHandler.await(5, TimeUnit.SECONDS), "offer2 must be promoted when offer1 closes");
+
+			// While offer2 is inside incomingHandler, deliver CLOSE(sid2) and queue an outbound open.
+			sink.accept(aliceId, SignalMessage.builder(SignalType.CLOSE, sid2).reasonCode(0).build());
+			CompletableFuture<PeerChannel> bobOutbound = bobMgr.openChannel(aliceId, new PeerChannelListener() {});
+
+			releaseOffer2Handler.countDown();
+			close1.get(5, TimeUnit.SECONDS);
+
+			// offer2 must have been canceled without creating a channel, and bobOutbound must start promptly.
+			assertTrue(bobSentOutboundOffer.await(5, TimeUnit.SECONDS),
+					"Queued outbound open must start once canceled promoted offer releases reservation");
+			assertEquals(0, offer2ClosedCallbacks.get(), "Canceled promoted offer must not start an answerer");
+
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			assertThrows(CompletionException.class, bobOutbound::join);
+		}
+
+		// 2. Synchronous throw from signaling.send() during rejection must still release inbound reservation.
+		List<BiConsumer<Id, SignalMessage>> rejectSinks = new CopyOnWriteArrayList<>();
+		CountDownLatch outboundStartedAfterRejectThrow = new CountDownLatch(1);
+		SignalingChannel throwingRejectSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				if (message.getType() == SignalType.CLOSE) {
+					throw new java.util.concurrent.RejectedExecutionException("signaling executor full");
+				}
+				if (message.getType() == SignalType.OFFER) {
+					outboundStartedAfterRejectThrow.countDown();
+				}
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				rejectSinks.add(listener);
+				return () -> rejectSinks.remove(listener);
+			}
+		};
+
+		try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, throwingRejectSig)
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> null)
+				.build()) {
+			byte[] sid3 = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sid3, (byte) 0x33);
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, sid3)
+					.iceCredentials("ufrag3", "password3333333333333333")
+					.certFingerprint(fp)
+					.tieBreaker(30L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+
+			// Rejection send throws synchronously, yet inbound reservation must be released.
+			rejectSinks.get(0).accept(aliceId, offer3);
+
+			CompletableFuture<PeerChannel> outbound = bobMgr.openChannel(aliceId, new PeerChannelListener() {});
+			assertTrue(outboundStartedAfterRejectThrow.await(5, TimeUnit.SECONDS),
+					"openChannel() must not stall after rejection signaling.send() throws synchronously");
+
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			assertThrows(CompletionException.class, outbound::join);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static CompletableFuture<byte[]> readAllStream(PeerStream stream) {
