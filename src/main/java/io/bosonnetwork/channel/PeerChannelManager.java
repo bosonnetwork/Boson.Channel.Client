@@ -61,8 +61,8 @@ public final class PeerChannelManager implements AutoCloseable {
 
 	private final Map<SessionKey, PeerChannel> channelsBySession = new ConcurrentHashMap<>();
 	private final Map<SessionKey, AdmittingOffer> admittingOffers = new ConcurrentHashMap<>();
-	private final Map<Id, Deque<PendingOutbound>> pendingOutboundByPeer = new ConcurrentHashMap<>();
-	private final Object pendingOutboundLock = new Object();
+	private final Map<Id, PeerNegotiationState> negotiationsByPeer = new ConcurrentHashMap<>();
+	private final Object negotiationLock = new Object();
 	private final AutoCloseable signalingSubscription;
 	private volatile boolean closed;
 
@@ -130,81 +130,136 @@ public final class PeerChannelManager implements AutoCloseable {
 		PendingOutbound pending = new PendingOutbound(remotePeerId, listener, result);
 
 		boolean startNow;
-		synchronized (pendingOutboundLock) {
+		synchronized (negotiationLock) {
 			if (closed) {
 				result.completeExceptionally(
 						new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
 				return result;
 			}
-			Deque<PendingOutbound> queue = pendingOutboundByPeer.computeIfAbsent(remotePeerId, k -> new ArrayDeque<>());
-			startNow = queue.isEmpty();
-			queue.addLast(pending);
+			PeerNegotiationState state = negotiationsByPeer.computeIfAbsent(
+					remotePeerId, k -> new PeerNegotiationState());
+			state.outboundQueue.addLast(pending);
+			startNow = !state.outboundActive && state.activeInboundCount == 0;
+			if (startNow) {
+				state.outboundActive = true;
+			}
 		}
 
 		if (startNow) {
-			startOutboundNegotiation(pending);
+			driveOutboundQueue(remotePeerId, pending);
 		}
 		return result;
 	}
 
-	private void startOutboundNegotiation(PendingOutbound pending) {
+	private void driveOutboundQueue(Id remotePeerId, PendingOutbound first) {
+		PendingOutbound current = first;
+		while (current != null) {
+			if (startSingleOutbound(current)) {
+				return;
+			}
+			synchronized (negotiationLock) {
+				current = finishOutboundAndNextLocked(remotePeerId, current);
+			}
+		}
+	}
+
+	private boolean startSingleOutbound(PendingOutbound pending) {
 		if (closed) {
-			finishPendingOutbound(pending);
-			pending.result.completeExceptionally(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
-			return;
-		}
-
-		byte[] sessionId = new byte[SignalMessage.SESSION_ID_BYTES];
-		RANDOM.nextBytes(sessionId);
-		// Use a non-zero 63-bit unsigned value so CBOR always encodes Major Type 0 (u64-compatible).
-		long tieBreaker = RANDOM.nextLong() & Long.MAX_VALUE;
-		if (tieBreaker == 0L) {
-			tieBreaker = 1L;
-		}
-
-		SessionKey key = new SessionKey(sessionId);
-		PeerChannel channel = new PeerChannel(
-				vertx, localPeerId, pending.remotePeerId, sessionId,
-				true, tieBreaker, identityPrivateKey, config,
-				signaling, iceServerProvider, pending.listener,
-				ch -> channelsBySession.remove(key, ch));
-
-		synchronized (pendingOutboundLock) {
-			if (closed) {
-				channel.close(0L, "manager closed");
-				finishPendingOutboundLocked(pending);
+			if (pending.claimed.compareAndSet(false, true)) {
 				pending.result.completeExceptionally(
 						new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
-				return;
 			}
-			pending.channel = channel;
+			return false;
 		}
 
-		channelsBySession.put(key, channel);
-		if (closed) {
-			channelsBySession.remove(key, channel);
-			channel.close(0L, "manager closed");
-			finishPendingOutbound(pending);
-			pending.result.completeExceptionally(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
-			return;
+		SessionKey key = null;
+		PeerChannel channel = null;
+		try {
+			byte[] sessionId = new byte[SignalMessage.SESSION_ID_BYTES];
+			RANDOM.nextBytes(sessionId);
+			// Use a non-zero 63-bit unsigned value so CBOR always encodes Major Type 0 (u64-compatible).
+			long tieBreaker = RANDOM.nextLong() & Long.MAX_VALUE;
+			if (tieBreaker == 0L) {
+				tieBreaker = 1L;
+			}
+
+			SessionKey sessionKey = new SessionKey(sessionId);
+			key = sessionKey;
+			PeerChannel created = new PeerChannel(
+					vertx, localPeerId, pending.remotePeerId, sessionId,
+					true, tieBreaker, identityPrivateKey, config,
+					signaling, iceServerProvider, pending.listener,
+					ch -> channelsBySession.remove(sessionKey, ch));
+			channel = created;
+
+			synchronized (negotiationLock) {
+				if (closed) {
+					created.close(0L, "manager closed");
+					if (pending.claimed.compareAndSet(false, true)) {
+						pending.result.completeExceptionally(
+								new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
+					}
+					return false;
+				}
+				PeerNegotiationState state = negotiationsByPeer.get(pending.remotePeerId);
+				if (state != null && state.activeInboundCount > 0) {
+					// An inbound offer reserved the peer while we were generating the cert;
+					// defer this outbound until finishInboundNegotiation() drains the queue.
+					created.close(0L, "deferred behind inbound negotiation");
+					state.outboundActive = false;
+					return true;
+				}
+				pending.channel = created;
+			}
+
+			channelsBySession.put(sessionKey, created);
+			if (closed) {
+				channelsBySession.remove(sessionKey, created);
+				created.close(0L, "manager closed");
+				if (pending.claimed.compareAndSet(false, true)) {
+					pending.result.completeExceptionally(
+							new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
+				}
+				return false;
+			}
+
+			created.ready().whenComplete((ch, err) -> {
+				if (!pending.claimed.compareAndSet(false, true)) {
+					// Glare handler has already claimed result and chained the replacement answerer channel.
+					return;
+				}
+				try {
+					if (err != null) {
+						pending.result.completeExceptionally(err);
+					} else {
+						pending.result.complete(ch);
+					}
+				} finally {
+					finishPendingOutbound(pending);
+				}
+			});
+
+			created.startOfferer();
+			return true;
+		} catch (RuntimeException | Error t) {
+			if (key != null && channel != null) {
+				channelsBySession.remove(key, channel);
+				try {
+					channel.close(0L, "open failed");
+				} catch (RuntimeException ignored) {
+				}
+			}
+			if (pending.claimed.compareAndSet(false, true)) {
+				pending.result.completeExceptionally(t);
+			}
+			if (t instanceof Error) {
+				synchronized (negotiationLock) {
+					finishOutboundAndNextLocked(pending.remotePeerId, pending);
+				}
+				throw t;
+			}
+			return false;
 		}
-
-		channel.ready().whenComplete((ch, err) -> {
-			if (!pending.claimed.compareAndSet(false, true)) {
-				// Glare handler has already claimed result and chained the replacement answerer channel.
-				return;
-			}
-			finishPendingOutbound(pending);
-			if (err != null) {
-				pending.result.completeExceptionally(err);
-			} else {
-				pending.result.complete(ch);
-			}
-		});
-
-		channel.startOfferer();
 	}
 
 	/**
@@ -279,8 +334,9 @@ public final class PeerChannelManager implements AutoCloseable {
 				return;
 			}
 
-			// Simultaneous-open glare detection.
-			GlareResolution glare = resolvePendingOutboundGlare(fromPeerId, offer.getTieBreaker());
+			// Simultaneous-open glare detection; if no active outbound offer exists, reserve an inbound
+			// negotiation slot atomically so concurrent openChannel(fromPeerId) calls wait behind our ANSWER.
+			GlareResolution glare = resolveGlareOrReserveInbound(fromPeerId, offer.getTieBreaker());
 			if (glare.localWon) {
 				log.debug("Glare with {}: local offer wins; ignoring remote offer", fromPeerId);
 				return;
@@ -292,47 +348,74 @@ public final class PeerChannelManager implements AutoCloseable {
 				if (localOfferChannel != null) {
 					localOfferChannel.yieldSilentlyForGlare();
 				}
-				PeerChannel answerer = acceptOfferWithListener(fromPeerId, key, offer, outbound.listener);
+				PeerChannel answerer;
+				try {
+					answerer = acceptOfferWithListener(fromPeerId, key, offer, outbound.listener);
+				} catch (RuntimeException e) {
+					try {
+						outbound.result.completeExceptionally(e);
+					} finally {
+						finishPendingOutbound(outbound);
+					}
+					return;
+				}
 				if (answerer == null) {
-					finishPendingOutbound(outbound);
-					outbound.result.completeExceptionally(
-							new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
+					try {
+						outbound.result.completeExceptionally(
+								new ChannelException(ChannelException.ErrorCode.CLOSED, "PeerChannelManager is closed"));
+					} finally {
+						finishPendingOutbound(outbound);
+					}
 					return;
 				}
 				answerer.ready().whenComplete((ch, err) -> {
-					finishPendingOutbound(outbound);
-					if (err != null) {
-						outbound.result.completeExceptionally(err);
-					} else {
-						outbound.result.complete(ch);
+					try {
+						if (err != null) {
+							outbound.result.completeExceptionally(err);
+						} else {
+							outbound.result.complete(ch);
+						}
+					} finally {
+						finishPendingOutbound(outbound);
 					}
 				});
 				return;
 			}
 
-			if (incomingHandler == null) {
-				log.debug("Rejecting incoming OFFER from {}: no incoming channel handler configured", fromPeerId);
-				signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
-						.reasonCode(1)
-						.build());
-				return;
-			}
-
-			PeerChannelListener listener;
+			boolean inboundHandedOff = false;
 			try {
-				listener = incomingHandler.apply(fromPeerId, offer);
-			} catch (RuntimeException e) {
-				log.warn("Incoming channel handler threw for peer {}", fromPeerId, e);
-				listener = null;
-			}
-			if (listener == null) {
-				signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
-						.reasonCode(1)
-						.build());
-				return;
-			}
+				if (incomingHandler == null) {
+					log.debug("Rejecting incoming OFFER from {}: no incoming channel handler configured", fromPeerId);
+					signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
+							.reasonCode(1)
+							.build());
+					return;
+				}
 
-			acceptOfferWithListener(fromPeerId, key, offer, listener);
+				PeerChannelListener listener;
+				try {
+					listener = incomingHandler.apply(fromPeerId, offer);
+				} catch (RuntimeException e) {
+					log.warn("Incoming channel handler threw for peer {}", fromPeerId, e);
+					listener = null;
+				}
+				if (listener == null) {
+					signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
+							.reasonCode(1)
+							.build());
+					return;
+				}
+
+				PeerChannel answerer = acceptOfferWithListener(fromPeerId, key, offer, listener);
+				if (answerer != null) {
+					inboundHandedOff = true;
+					answerer.ready().whenComplete((ch, err) -> finishInboundNegotiation(fromPeerId));
+				}
+			} finally {
+				if (!inboundHandedOff) {
+					finishInboundNegotiation(fromPeerId);
+				}
+			}
 		} finally {
 			List<SignalMessage> extra;
 			synchronized (mine) {
@@ -393,47 +476,80 @@ public final class PeerChannelManager implements AutoCloseable {
 
 	private void finishPendingOutbound(PendingOutbound pending) {
 		PendingOutbound next;
-		synchronized (pendingOutboundLock) {
-			next = finishPendingOutboundLocked(pending);
+		synchronized (negotiationLock) {
+			next = finishOutboundAndNextLocked(pending.remotePeerId, pending);
 		}
 		if (next != null) {
-			startOutboundNegotiation(next);
+			driveOutboundQueue(pending.remotePeerId, next);
 		}
 	}
 
-	private @Nullable PendingOutbound finishPendingOutboundLocked(PendingOutbound pending) {
-		Deque<PendingOutbound> queue = pendingOutboundByPeer.get(pending.remotePeerId);
-		if (queue == null) {
+	private @Nullable PendingOutbound finishOutboundAndNextLocked(Id remotePeerId, PendingOutbound pending) {
+		PeerNegotiationState state = negotiationsByPeer.get(remotePeerId);
+		if (state == null) {
 			return null;
 		}
-		boolean wasHead = queue.peekFirst() == pending;
-		queue.remove(pending);
-		if (queue.isEmpty()) {
-			pendingOutboundByPeer.remove(pending.remotePeerId);
+		boolean wasHead = state.outboundQueue.peekFirst() == pending;
+		state.outboundQueue.remove(pending);
+		if (wasHead) {
+			state.outboundActive = false;
+		}
+		if (state.outboundQueue.isEmpty()) {
+			if (state.activeInboundCount == 0 && !state.outboundActive) {
+				negotiationsByPeer.remove(remotePeerId);
+			}
 			return null;
 		}
-		return (!closed && wasHead) ? queue.peekFirst() : null;
+		if (!closed && !state.outboundActive && state.activeInboundCount == 0) {
+			state.outboundActive = true;
+			return state.outboundQueue.peekFirst();
+		}
+		return null;
 	}
 
-	private GlareResolution resolvePendingOutboundGlare(Id remotePeerId, long remoteTieBreaker) {
-		synchronized (pendingOutboundLock) {
-			Deque<PendingOutbound> queue = pendingOutboundByPeer.get(remotePeerId);
-			if (queue == null || queue.isEmpty()) {
-				return GlareResolution.NONE;
+	private void finishInboundNegotiation(Id remotePeerId) {
+		PendingOutbound next = null;
+		synchronized (negotiationLock) {
+			PeerNegotiationState state = negotiationsByPeer.get(remotePeerId);
+			if (state == null) {
+				return;
 			}
-			PendingOutbound head = queue.peekFirst();
-			if (head == null || head.channel == null || head.claimed.get()) {
-				return GlareResolution.NONE;
+			if (state.activeInboundCount > 0) {
+				state.activeInboundCount--;
 			}
-			PeerChannel localOfferChannel = head.channel;
-			if (localWinsGlare(localOfferChannel.getTieBreaker(), localPeerId, remoteTieBreaker, remotePeerId)) {
-				return GlareResolution.LOCAL_WINS;
+			if (state.activeInboundCount == 0 && !state.outboundActive) {
+				if (state.outboundQueue.isEmpty()) {
+					negotiationsByPeer.remove(remotePeerId);
+				} else if (!closed) {
+					state.outboundActive = true;
+					next = state.outboundQueue.peekFirst();
+				}
 			}
-			if (head.claimed.compareAndSet(false, true)) {
-				// Keep head at front of queue until replacement answerer finishes negotiating so
-				// queued opens for the same peer remain serialized behind this negotiation.
-				return new GlareResolution(false, head);
+		}
+		if (next != null) {
+			driveOutboundQueue(remotePeerId, next);
+		}
+	}
+
+	private GlareResolution resolveGlareOrReserveInbound(Id remotePeerId, long remoteTieBreaker) {
+		synchronized (negotiationLock) {
+			PeerNegotiationState state = negotiationsByPeer.computeIfAbsent(
+					remotePeerId, k -> new PeerNegotiationState());
+			if (state.outboundActive) {
+				PendingOutbound head = state.outboundQueue.peekFirst();
+				if (head != null && head.channel != null && !head.claimed.get()) {
+					PeerChannel localOfferChannel = head.channel;
+					if (localWinsGlare(localOfferChannel.getTieBreaker(), localPeerId, remoteTieBreaker, remotePeerId)) {
+						return GlareResolution.LOCAL_WINS;
+					}
+					if (head.claimed.compareAndSet(false, true)) {
+						// Keep head active until replacement answerer finishes negotiating so
+						// queued opens for the same peer remain serialized behind this negotiation.
+						return new GlareResolution(false, head);
+					}
+				}
 			}
+			state.activeInboundCount++;
 			return GlareResolution.NONE;
 		}
 	}
@@ -463,15 +579,15 @@ public final class PeerChannelManager implements AutoCloseable {
 			log.debug("Error closing signaling subscription: {}", e.getMessage());
 		}
 		List<PendingOutbound> queuedOutbounds = new ArrayList<>();
-		synchronized (pendingOutboundLock) {
-			for (Deque<PendingOutbound> queue : pendingOutboundByPeer.values()) {
-				for (PendingOutbound pending : queue) {
+		synchronized (negotiationLock) {
+			for (PeerNegotiationState state : negotiationsByPeer.values()) {
+				for (PendingOutbound pending : state.outboundQueue) {
 					if (pending.channel == null && pending.claimed.compareAndSet(false, true)) {
 						queuedOutbounds.add(pending);
 					}
 				}
 			}
-			pendingOutboundByPeer.clear();
+			negotiationsByPeer.clear();
 		}
 		for (PendingOutbound pending : queuedOutbounds) {
 			pending.result.completeExceptionally(
@@ -487,6 +603,12 @@ public final class PeerChannelManager implements AutoCloseable {
 	@Override
 	public void close() {
 		closeAll();
+	}
+
+	private static final class PeerNegotiationState {
+		int activeInboundCount;
+		boolean outboundActive;
+		final Deque<PendingOutbound> outboundQueue = new ArrayDeque<>();
 	}
 
 	private static final class PendingOutbound {
