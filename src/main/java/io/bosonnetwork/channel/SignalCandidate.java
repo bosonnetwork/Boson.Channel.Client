@@ -76,6 +76,9 @@ public final class SignalCandidate {
 		if (address == null || address.isUnresolved() || address.getAddress() == null) {
 			throw new IllegalArgumentException("address must be non-null and resolved");
 		}
+		if (address.getPort() <= 0 || address.getPort() > 65535) {
+			throw new IllegalArgumentException("port must be in 1..65535");
+		}
 		this.componentId = componentId;
 		this.type = type;
 		this.transport = transport;
