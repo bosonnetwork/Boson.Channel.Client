@@ -62,6 +62,7 @@ public final class SignalMessage {
 	private final @Nullable String alpn;
 	private final long tieBreaker;
 	private final int reasonCode;
+	private final long createdAt;
 
 	private SignalMessage(Builder builder) {
 		this.version = builder.version;
@@ -75,6 +76,7 @@ public final class SignalMessage {
 		this.alpn = builder.alpn;
 		this.tieBreaker = builder.tieBreaker;
 		this.reasonCode = builder.reasonCode;
+		this.createdAt = builder.createdAt;
 	}
 
 	/**
@@ -143,6 +145,11 @@ public final class SignalMessage {
 		return reasonCode;
 	}
 
+	/** @return creation timestamp in Unix epoch seconds, or {@code 0} if omitted */
+	public long getCreatedAt() {
+		return createdAt;
+	}
+
 	@Override
 	public boolean equals(Object other) {
 		if (this == other) {
@@ -162,13 +169,14 @@ public final class SignalMessage {
 				&& endOfCandidates == that.endOfCandidates
 				&& Objects.equals(alpn, that.alpn)
 				&& tieBreaker == that.tieBreaker
-				&& reasonCode == that.reasonCode;
+				&& reasonCode == that.reasonCode
+				&& createdAt == that.createdAt;
 	}
 
 	@Override
 	public int hashCode() {
 		int result = Objects.hash(version, type, iceUfrag, icePassword, candidates,
-				endOfCandidates, alpn, tieBreaker, reasonCode);
+				endOfCandidates, alpn, tieBreaker, reasonCode, createdAt);
 		result = 31 * result + Arrays.hashCode(sessionId);
 		result = 31 * result + Arrays.hashCode(certFingerprint);
 		return result;
@@ -193,6 +201,7 @@ public final class SignalMessage {
 		private @Nullable String alpn;
 		private long tieBreaker;
 		private int reasonCode;
+		private long createdAt;
 
 		private Builder(SignalType type, byte[] sessionId) {
 			this.type = Objects.requireNonNull(type, "type");
@@ -317,6 +326,20 @@ public final class SignalMessage {
 		 */
 		public Builder reasonCode(int reasonCode) {
 			this.reasonCode = reasonCode;
+			return this;
+		}
+
+		/**
+		 * Sets the optional creation timestamp in Unix epoch seconds ({@code 0} omits it on the wire).
+		 *
+		 * @param createdAt non-negative Unix epoch seconds
+		 * @return this builder
+		 */
+		public Builder createdAt(long createdAt) {
+			if (createdAt < 0L) {
+				throw new IllegalArgumentException("createdAt must be non-negative");
+			}
+			this.createdAt = createdAt;
 			return this;
 		}
 

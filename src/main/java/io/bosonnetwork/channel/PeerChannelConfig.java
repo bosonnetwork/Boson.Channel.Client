@@ -45,6 +45,9 @@ public final class PeerChannelConfig {
 	/** Default QUIC ACK-eliciting keepalive interval to keep NAT pinholes and TURN bindings fresh. */
 	public static final Duration DEFAULT_KEEPALIVE_INTERVAL = Duration.ofSeconds(15);
 
+	/** Default maximum age for incoming signaling offers before they are rejected as stale. */
+	public static final Duration DEFAULT_MAX_OFFER_AGE = Duration.ofMinutes(5);
+
 	/** Default maximum concurrent peer-initiated bidirectional streams. */
 	public static final long DEFAULT_MAX_BIDI_STREAMS = 100L;
 
@@ -67,6 +70,7 @@ public final class PeerChannelConfig {
 	private final Duration connectTimeout;
 	private final Duration idleTimeout;
 	private final Duration keepaliveInterval;
+	private final Duration maxOfferAge;
 	private final long maxBidiStreams;
 	private final long maxUniStreams;
 	private final long initialMaxData;
@@ -83,6 +87,7 @@ public final class PeerChannelConfig {
 		this.connectTimeout = builder.connectTimeout;
 		this.idleTimeout = builder.idleTimeout;
 		this.keepaliveInterval = builder.keepaliveInterval;
+		this.maxOfferAge = builder.maxOfferAge;
 		this.maxBidiStreams = builder.maxBidiStreams;
 		this.maxUniStreams = builder.maxUniStreams;
 		this.initialMaxData = builder.initialMaxData;
@@ -183,12 +188,18 @@ public final class PeerChannelConfig {
 		return bindAddresses;
 	}
 
+	/** @return maximum allowed age for incoming signaling offers ({@link Duration#ZERO} disables age checks) */
+	public Duration getMaxOfferAge() {
+		return maxOfferAge;
+	}
+
 	/** Builder for immutable {@link PeerChannelConfig} instances. */
 	public static final class Builder {
 		private String alpn = DEFAULT_ALPN;
 		private Duration connectTimeout = DEFAULT_CONNECT_TIMEOUT;
 		private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
 		private Duration keepaliveInterval = DEFAULT_KEEPALIVE_INTERVAL;
+		private Duration maxOfferAge = DEFAULT_MAX_OFFER_AGE;
 		private long maxBidiStreams = DEFAULT_MAX_BIDI_STREAMS;
 		private long maxUniStreams = DEFAULT_MAX_UNI_STREAMS;
 		private long initialMaxData = DEFAULT_INITIAL_MAX_DATA;
@@ -259,6 +270,22 @@ public final class PeerChannelConfig {
 				throw new IllegalArgumentException("keepaliveInterval must be non-negative");
 			}
 			this.keepaliveInterval = keepaliveInterval;
+			return this;
+		}
+
+		/**
+		 * Sets the maximum allowed age for incoming signaling offers that carry a creation timestamp
+		 * ({@link Duration#ZERO} disables age filtering).
+		 *
+		 * @param maxOfferAge non-negative duration
+		 * @return this builder
+		 */
+		public Builder maxOfferAge(Duration maxOfferAge) {
+			Objects.requireNonNull(maxOfferAge, "maxOfferAge");
+			if (maxOfferAge.isNegative()) {
+				throw new IllegalArgumentException("maxOfferAge must be non-negative");
+			}
+			this.maxOfferAge = maxOfferAge;
 			return this;
 		}
 

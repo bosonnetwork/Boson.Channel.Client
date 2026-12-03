@@ -24,6 +24,7 @@ package io.bosonnetwork.channel;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -36,12 +37,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -795,6 +798,219 @@ class PeerChannelIntegrationTest {
 			s.write(payload, true).get(5, TimeUnit.SECONDS);
 			assertArrayEquals(payload, bobGot.get(10, TimeUnit.SECONDS));
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void preWriteReadCanceledReadAndStreamCreditReservation() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		// Bob allows only 1 concurrent peer-initiated bidirectional stream so we can verify credit reservation.
+		PeerChannelConfig bobCfg = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.maxBidiStreams(1L)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		CompletableFuture<PeerStream> bobStream1 = new CompletableFuture<>();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(bobCfg)
+				.incomingHandler((from, offer) -> new PeerChannelListener() {
+					@Override
+					public void onStream(PeerChannel channel, PeerStream stream) {
+						bobStream1.complete(stream);
+					}
+				})
+				.build()) {
+
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+
+			// 1. Reserve stream credit immediately on openStream() before any write occurs.
+			PeerStream s1 = aliceCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletionException limitEx = assertThrows(CompletionException.class,
+					() -> aliceCh.openStream().join());
+			assertTrue(limitEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.QUIC_ERROR,
+					((ChannelException) limitEx.getCause()).getCode());
+
+			// 2. Queue read() on s1 BEFORE its first write; must stay pending instead of returning false EOF.
+			CompletableFuture<byte[]> preWriteRead = s1.read();
+			assertFalse(preWriteRead.isDone(), "Pre-write read() must remain pending until peer replies");
+
+			byte[] req = "hello-pre-write".getBytes(StandardCharsets.UTF_8);
+			s1.write(req, false).get(5, TimeUnit.SECONDS);
+
+			PeerStream bobS1 = bobStream1.get(10, TimeUnit.SECONDS);
+			byte[] gotReq = bobS1.read().get(5, TimeUnit.SECONDS);
+			assertArrayEquals(req, gotReq);
+
+			byte[] reply1 = "reply-after-pre-write".getBytes(StandardCharsets.UTF_8);
+			bobS1.write(reply1, false).get(5, TimeUnit.SECONDS);
+			assertArrayEquals(reply1, preWriteRead.get(5, TimeUnit.SECONDS),
+					"Pre-write read() must receive peer reply rather than null EOF");
+
+			// 3. Cancel a pending read() before peer sends data; next read() must still receive the payload.
+			CompletableFuture<byte[]> canceledRead = s1.read();
+			assertTrue(canceledRead.cancel(true));
+
+			byte[] reply2 = "preserved-after-cancel".getBytes(StandardCharsets.UTF_8);
+			bobS1.write(reply2, true).get(5, TimeUnit.SECONDS);
+
+			byte[] gotReply2 = readAllStream(s1).get(5, TimeUnit.SECONDS);
+			assertArrayEquals(reply2, gotReply2,
+					"Canceled read() future must not discard incoming QUIC stream data");
+
+			s1.finish().get(5, TimeUnit.SECONDS);
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void serializesConcurrentOpensRetiresClosedOffersAndRejectsStaleOffers() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+
+		List<SignalMessage> aliceToBobSignals = new CopyOnWriteArrayList<>();
+		InMemorySignalingBus bus = newBus((from, msg) -> {
+			if (from.equals(aliceId)) {
+				aliceToBobSignals.add(msg);
+			}
+			return msg;
+		});
+
+		AtomicInteger bobAcceptedCount = new AtomicInteger();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(PeerChannelConfig.builder()
+						.connectTimeout(Duration.ofSeconds(15))
+						.maxOfferAge(Duration.ofSeconds(60))
+						.bindAddresses(List.of(localNonLoopbackIpv4()))
+						.build())
+				.incomingHandler((from, offer) -> {
+					bobAcceptedCount.incrementAndGet();
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+
+			// 1. Two simultaneous openChannel() calls to the same peer serialize cleanly and both connect.
+			CompletableFuture<PeerChannel> open1 = aliceMgr.openChannel(bobId, new PeerChannelListener() {});
+			CompletableFuture<PeerChannel> open2 = aliceMgr.openChannel(bobId, new PeerChannelListener() {});
+			PeerChannel ch1 = open1.get(20, TimeUnit.SECONDS);
+			PeerChannel ch2 = open2.get(20, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CONNECTED, ch1.getState());
+			assertEquals(ChannelState.CONNECTED, ch2.getState());
+			assertEquals(2, bobAcceptedCount.get());
+
+			// 2. Closing an established channel sends a signaling CLOSE tombstone to retire the DHT OFFER.
+			ch1.close(0L, "done").get(5, TimeUnit.SECONDS);
+			ch2.close(0L, "done").get(5, TimeUnit.SECONDS);
+
+			long deadline = System.currentTimeMillis() + 3000L;
+			boolean sawCloseTombstone = false;
+			while (System.currentTimeMillis() < deadline) {
+				sawCloseTombstone = aliceToBobSignals.stream().anyMatch(m -> m.getType() == SignalType.CLOSE);
+				if (sawCloseTombstone) {
+					break;
+				}
+				Thread.sleep(20);
+			}
+			assertTrue(sawCloseTombstone, "Closing a connected channel must emit a signaling CLOSE tombstone");
+
+			// 3. Stale incoming OFFER (older than maxOfferAge) must be dropped without invoking incomingHandler.
+			int beforeStale = bobAcceptedCount.get();
+			byte[] staleSession = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(staleSession, (byte) 0x5A);
+			byte[] dummyFp = new byte[SignalMessage.FINGERPRINT_BYTES];
+			Arrays.fill(dummyFp, (byte) 0x3C);
+			SignalMessage staleOffer = SignalMessage.builder(SignalType.OFFER, staleSession)
+					.iceCredentials("staleUfrag", "stalePassword12345678901")
+					.certFingerprint(dummyFp)
+					.tieBreaker(999L)
+					.createdAt((System.currentTimeMillis() / 1000L) - 3600L)
+					.build();
+			bus.endpoint(aliceId).send(bobId, staleOffer).get(5, TimeUnit.SECONDS);
+			Thread.sleep(150);
+			assertEquals(beforeStale, bobAcceptedCount.get(),
+					"Stale OFFER older than maxOfferAge must be ignored");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void atomicIncomingOfferAdmissionDeduplicatesConcurrentDeliveries() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+
+		List<BiConsumer<Id, SignalMessage>> bobListeners = new CopyOnWriteArrayList<>();
+		SignalingChannel manualSignaling = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				bobListeners.add(listener);
+				return () -> bobListeners.remove(listener);
+			}
+		};
+
+		AtomicInteger handlerCalls = new AtomicInteger();
+		CountDownLatch enteredHandler = new CountDownLatch(1);
+		CountDownLatch releaseHandler = new CountDownLatch(1);
+
+		try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, manualSignaling)
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					handlerCalls.incrementAndGet();
+					enteredHandler.countDown();
+					try {
+						releaseHandler.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+
+			byte[] sessionId = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sessionId, (byte) 0x77);
+			byte[] fp = new byte[SignalMessage.FINGERPRINT_BYTES];
+			Arrays.fill(fp, (byte) 0x22);
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
+					.iceCredentials("dupUfrag", "dupPassword1234567890123")
+					.certFingerprint(fp)
+					.tieBreaker(555L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+
+			BiConsumer<Id, SignalMessage> bobSink = bobListeners.get(0);
+			CompletableFuture<Void> t1 = CompletableFuture.runAsync(() -> bobSink.accept(aliceId, offer));
+			assertTrue(enteredHandler.await(5, TimeUnit.SECONDS));
+
+			// Second concurrent delivery of the exact same OFFER while t1 is still inside incomingHandler.
+			CompletableFuture<Void> t2 = CompletableFuture.runAsync(() -> bobSink.accept(aliceId, offer));
+			t2.get(5, TimeUnit.SECONDS);
+
+			releaseHandler.countDown();
+			t1.get(5, TimeUnit.SECONDS);
+
+			assertEquals(1, handlerCalls.get(),
+					"Concurrent duplicate OFFERs for the same session must invoke incomingHandler only once");
+			assertEquals(1, bobMgr.getActiveChannels().size(),
+					"Exactly one PeerChannel must be admitted for duplicate OFFER deliveries");
+
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
 		}
 	}

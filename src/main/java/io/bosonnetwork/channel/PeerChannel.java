@@ -47,6 +47,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -146,7 +147,7 @@ public final class PeerChannel implements AutoCloseable {
 	private final PeerChannelListener listener;
 	private final ChannelCertificate localCertificate;
 	private final IceCredentials localIceCredentials;
-	private final @Nullable Runnable onTerminateCallback;
+	private final @Nullable Consumer<PeerChannel> onTerminateCallback;
 	private final long startNanos;
 
 	// Reusable direct ByteBuffers owned exclusively by this channel's context.
@@ -213,7 +214,7 @@ public final class PeerChannel implements AutoCloseable {
 			Signature.@Nullable PrivateKey identityPrivateKey,
 			PeerChannelConfig config, SignalingChannel signaling,
 			IceServerProvider iceServerProvider, PeerChannelListener listener,
-			@Nullable Runnable onTerminateCallback) {
+			@Nullable Consumer<PeerChannel> onTerminateCallback) {
 		this.vertx = Objects.requireNonNull(vertx, "vertx");
 		this.context = vertx.getOrCreateContext();
 		this.localPeerId = Objects.requireNonNull(localPeerId, "localPeerId");
@@ -364,15 +365,28 @@ public final class PeerChannel implements AutoCloseable {
 						"Peer stream concurrency limit reached"));
 				return;
 			}
-			long id;
+			long id = bidirectional ? nextLocalBidiStreamId : nextLocalUniStreamId;
+			try {
+				// Materialize the stream natively in quiche now so peer stream credit is reserved
+				// immediately and streamRecv() on a pre-write read() returns DONE instead of INVALID_STREAM_STATE.
+				conn.streamPriority(id, 127, false);
+			} catch (QuicheException e) {
+				if (e.error() == QuicheError.STREAM_LIMIT) {
+					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+							"Peer stream concurrency limit reached", e));
+				} else {
+					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+							"Failed to open QUIC stream: " + e.getMessage(), e));
+				}
+				return;
+			}
 			if (bidirectional) {
-				id = nextLocalBidiStreamId;
 				nextLocalBidiStreamId += 4L;
 			} else {
-				id = nextLocalUniStreamId;
 				nextLocalUniStreamId += 4L;
 			}
 			PeerStream stream = new PeerStream(this, id, bidirectional, true);
+			stream.nativeOpened = true;
 			streams.put(id, stream);
 			future.complete(stream);
 		});
@@ -536,8 +550,12 @@ public final class PeerChannel implements AutoCloseable {
 					handleRemoteCandidates(msg);
 					break;
 				case CLOSE:
+					if (state == ChannelState.CONNECTED) {
+						log.debug("Ignoring signaling CLOSE from {} on already-connected channel", remotePeerId);
+						break;
+					}
 					log.debug("Received signaling CLOSE from {} (reason={})", remotePeerId, msg.getReasonCode());
-					initiateGracefulClose(0L, "remote signaling close", null, false);
+					initiateGracefulClose(0L, "remote signaling close", null, true);
 					break;
 				default:
 					log.debug("Ignoring unexpected signal type {} on active channel", msg.getType());
@@ -1029,7 +1047,8 @@ public final class PeerChannel implements AutoCloseable {
 				.endOfCandidates(localGatheringComplete)
 				.alpn(negotiatedAlpn);
 		if (offerer) {
-			builder.tieBreaker(tieBreaker);
+			builder.tieBreaker(tieBreaker)
+					.createdAt(System.currentTimeMillis() / 1000L);
 		}
 		bufferedLocalCandidates.clear();
 		sendSignal(builder.build());
@@ -1468,9 +1487,12 @@ public final class PeerChannel implements AutoCloseable {
 	}
 
 	private void drainStreamRead(Connection conn, PeerStream stream) {
+		if (!stream.nativeOpened) {
+			return;
+		}
 		int maxBuffer = config.getStreamReadBufferBytes();
 		while (!disposed && !stream.remoteFinReceived && stream.readError == null) {
-			if (stream.pendingReaders.isEmpty() && stream.bufferedReadBytes >= maxBuffer) {
+			if (!stream.hasActivePendingReaders() && stream.bufferedReadBytes >= maxBuffer) {
 				// Apply QUIC receive flow-control backpressure until the caller drains read().
 				break;
 			}
@@ -1483,7 +1505,9 @@ public final class PeerChannel implements AutoCloseable {
 					stream.failRead(new ChannelException(ChannelException.ErrorCode.STREAM_RESET,
 							e.streamErrorCode(), "Stream " + stream.getId() + " reset by peer", e));
 				} else if (e.error() == QuicheError.INVALID_STREAM_STATE) {
-					stream.markRemoteFin();
+					if (conn.streamFinished(stream.getId())) {
+						stream.markRemoteFin();
+					}
 				} else {
 					stream.failRead(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 							"Stream read failed: " + e.getMessage(), e));
@@ -1878,7 +1902,6 @@ public final class PeerChannel implements AutoCloseable {
 		if (cause != null && terminalCause == null) {
 			terminalCause = cause;
 		}
-		ChannelState prevState = state;
 		transitionTo(ChannelState.CLOSING);
 
 		cancelTimer(connectTimerId);
@@ -1896,11 +1919,17 @@ public final class PeerChannel implements AutoCloseable {
 			} catch (RuntimeException e) {
 				log.debug("Error sending QUIC CONNECTION_CLOSE: {}", e.getMessage());
 			}
-		} else if (!skipSignalingClose && initialSignalSent
-				&& (prevState == ChannelState.SIGNALING || prevState == ChannelState.ICE_CONNECTING)) {
-			signaling.send(remotePeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
-					.reasonCode((int) appErrorCode)
-					.build());
+		}
+		if (!skipSignalingClose && initialSignalSent) {
+			// Also retire any lingering signaling snapshot (e.g., DHT OFFER/ANSWER) with a CLOSE tombstone.
+			try {
+				signaling.send(remotePeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
+						.reasonCode((int) appErrorCode)
+						.build())
+						.exceptionally(err -> null);
+			} catch (RuntimeException e) {
+				log.debug("Error sending signaling CLOSE to {}: {}", remotePeerId, e.getMessage());
+			}
 		}
 
 		IceAgent agent = iceAgent;
@@ -2013,7 +2042,7 @@ public final class PeerChannel implements AutoCloseable {
 
 		if (onTerminateCallback != null) {
 			try {
-				onTerminateCallback.run();
+				onTerminateCallback.accept(this);
 			} catch (RuntimeException e) {
 				log.warn("Error in channel terminate callback", e);
 			}

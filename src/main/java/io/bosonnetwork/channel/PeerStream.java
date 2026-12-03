@@ -55,6 +55,7 @@ public final class PeerStream {
 	final Deque<byte[]> bufferedReads = new ArrayDeque<>();
 	final Deque<CompletableFuture<byte @Nullable []>> pendingReaders = new ArrayDeque<>();
 	int bufferedReadBytes;
+	boolean nativeOpened;
 	boolean localFinQueued;
 	boolean localFinSent;
 	boolean remoteFinReceived;
@@ -66,6 +67,7 @@ public final class PeerStream {
 		this.id = id;
 		this.bidirectional = bidirectional;
 		this.localInitiated = localInitiated;
+		this.nativeOpened = !localInitiated;
 	}
 
 	/** @return the QUIC stream identifier */
@@ -171,13 +173,19 @@ public final class PeerStream {
 		if (chunk.length == 0) {
 			return;
 		}
-		CompletableFuture<byte @Nullable []> reader = pendingReaders.poll();
-		if (reader != null) {
-			reader.complete(chunk);
-		} else {
-			bufferedReads.add(chunk);
-			bufferedReadBytes += chunk.length;
+		while (!pendingReaders.isEmpty()) {
+			CompletableFuture<byte @Nullable []> reader = pendingReaders.poll();
+			if (reader != null && reader.complete(chunk)) {
+				return;
+			}
 		}
+		bufferedReads.add(chunk);
+		bufferedReadBytes += chunk.length;
+	}
+
+	boolean hasActivePendingReaders() {
+		pendingReaders.removeIf(CompletableFuture::isDone);
+		return !pendingReaders.isEmpty();
 	}
 
 	void markRemoteFin() {
@@ -225,7 +233,8 @@ public final class PeerStream {
 		boolean writeDone = !isWritable()
 				|| ((localFinSent || writeError != null) && pendingWrites.isEmpty());
 		boolean readDone = !isReadable()
-				|| ((remoteFinReceived || readError != null) && bufferedReads.isEmpty() && pendingReaders.isEmpty());
+				|| ((remoteFinReceived || readError != null)
+						&& bufferedReads.isEmpty() && !hasActivePendingReaders());
 		return writeDone && readDone;
 	}
 

@@ -256,4 +256,32 @@ class SignalCodecTest {
 		assertThrows(IllegalArgumentException.class,
 				() -> IceServer.parseUri("turn:2001:db8::1?transport=udp", "u", "p"));
 	}
+
+	@Test
+	void createdAtRoundTripsAndRejectsNegative() {
+		byte[] sessionId = fillBytes(16, 40);
+		byte[] fp = fillBytes(32, 41);
+		long ts = 1_760_000_123L;
+
+		SignalMessage withTs = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufrag1234", "password1234567890123456")
+				.certFingerprint(fp)
+				.tieBreaker(123L)
+				.createdAt(ts)
+				.build();
+		SignalMessage decoded = SignalCodec.decode(SignalCodec.encode(withTs));
+		assertEquals(ts, decoded.getCreatedAt());
+		assertEquals(withTs, decoded);
+
+		SignalMessage withoutTs = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufrag1234", "password1234567890123456")
+				.certFingerprint(fp)
+				.tieBreaker(123L)
+				.build();
+		assertEquals(0L, SignalCodec.decode(SignalCodec.encode(withoutTs)).getCreatedAt());
+		assertTrue(SignalCodec.encode(withoutTs).length < SignalCodec.encode(withTs).length);
+
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CLOSE, sessionId)
+				.createdAt(-1L));
+	}
 }

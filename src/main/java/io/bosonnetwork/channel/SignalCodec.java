@@ -50,6 +50,7 @@ import com.fasterxml.jackson.dataformat.cbor.CBORParser;
  *   <li>{@code 8}: alpn ({@code String}, omitted when default or {@code null})</li>
  *   <li>{@code 9}: tieBreaker ({@code long}, omitted when {@code 0})</li>
  *   <li>{@code 10}: reasonCode ({@code int}, omitted when {@code 0})</li>
+ *   <li>{@code 11}: createdAt ({@code long}, Unix epoch seconds, omitted when {@code 0})</li>
  * </ul>
  */
 public final class SignalCodec {
@@ -64,6 +65,7 @@ public final class SignalCodec {
 	private static final int KEY_ALPN = 8;
 	private static final int KEY_TIE_BREAKER = 9;
 	private static final int KEY_REASON_CODE = 10;
+	private static final int KEY_CREATED_AT = 11;
 
 	private static final int MAX_CANDIDATES = 64;
 	private static final BigInteger MAX_UNSIGNED_LONG = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
@@ -109,6 +111,9 @@ public final class SignalCodec {
 					entries++;
 				}
 				if (message.getReasonCode() != 0) {
+					entries++;
+				}
+				if (message.getCreatedAt() != 0L) {
 					entries++;
 				}
 
@@ -175,6 +180,11 @@ public final class SignalCodec {
 					gen.writeNumber(message.getReasonCode());
 				}
 
+				if (message.getCreatedAt() != 0L) {
+					gen.writeFieldId(KEY_CREATED_AT);
+					gen.writeNumber(message.getCreatedAt());
+				}
+
 				gen.writeEndObject();
 			}
 			return baos.toByteArray();
@@ -214,6 +224,7 @@ public final class SignalCodec {
 			String alpn = null;
 			long tieBreaker = 0L;
 			int reasonCode = 0;
+			long createdAt = 0L;
 
 			while (parser.nextToken() != JsonToken.END_OBJECT) {
 				if (parser.currentToken() != JsonToken.FIELD_NAME) {
@@ -290,6 +301,14 @@ public final class SignalCodec {
 						expectToken(val, JsonToken.VALUE_NUMBER_INT, "reasonCode");
 						reasonCode = parser.getIntValue();
 					}
+					case KEY_CREATED_AT -> {
+						expectToken(val, JsonToken.VALUE_NUMBER_INT, "createdAt");
+						createdAt = parser.getLongValue();
+						if (createdAt < 0L) {
+							throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+									"createdAt must be non-negative");
+						}
+					}
 					default -> parser.skipChildren();
 				}
 			}
@@ -309,7 +328,8 @@ public final class SignalCodec {
 					.endOfCandidates(endOfCandidates)
 					.alpn(alpn)
 					.tieBreaker(tieBreaker)
-					.reasonCode(reasonCode);
+					.reasonCode(reasonCode)
+					.createdAt(createdAt);
 			if (ufrag != null || password != null) {
 				if (ufrag == null || password == null) {
 					throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
