@@ -161,39 +161,48 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return created;
 		}
 
-		Signature.KeyPair inboundSlot = deriveSlotKeyPair(
-				localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
-		Id slotId = Id.of(inboundSlot.publicKey().bytes());
+		try {
+			Signature.KeyPair inboundSlot = deriveSlotKeyPair(
+					localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
+			Id slotId = Id.of(inboundSlot.publicKey().bytes());
+			int knownSeq = highestInboundSeq.getOrDefault(remotePeerId, -1);
 
-		node.subscribeValue(slotId, value -> onInboundValue(remotePeerId, value))
-				.whenComplete((sub, err) -> {
-					if (err != null) {
-						pendingSubscriptions.remove(remotePeerId, created);
-						created.completeExceptionally(err);
-						return;
-					}
-					if (closed) {
-						sub.cancel();
-						pendingSubscriptions.remove(remotePeerId, created);
-						created.completeExceptionally(new ChannelException(
-								ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
-						return;
-					}
-					Subscription existing = subscriptions.putIfAbsent(remotePeerId, sub);
-					if (existing != null) {
-						sub.cancel();
-					} else if (closed) {
-						if (subscriptions.remove(remotePeerId, sub)) {
+			node.subscribeValue(slotId, knownSeq, value -> onInboundValue(remotePeerId, value))
+					.whenComplete((sub, err) -> {
+						if (err != null) {
+							pendingSubscriptions.remove(remotePeerId, created);
+							created.completeExceptionally(err);
+							return;
+						}
+						if (closed) {
 							sub.cancel();
+							pendingSubscriptions.remove(remotePeerId, created);
+							created.completeExceptionally(new ChannelException(
+									ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+							return;
+						}
+						Subscription existing = subscriptions.putIfAbsent(remotePeerId, sub);
+						if (existing != null) {
+							sub.cancel();
+						} else if (closed) {
+							if (subscriptions.remove(remotePeerId, sub)) {
+								sub.cancel();
+							}
+							pendingSubscriptions.remove(remotePeerId, created);
+							created.completeExceptionally(new ChannelException(
+									ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+							return;
 						}
 						pendingSubscriptions.remove(remotePeerId, created);
-						created.completeExceptionally(new ChannelException(
-								ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
-						return;
-					}
-					pendingSubscriptions.remove(remotePeerId, created);
-					created.complete(null);
-				});
+						created.complete(null);
+					});
+		} catch (RuntimeException | Error e) {
+			pendingSubscriptions.remove(remotePeerId, created);
+			created.completeExceptionally(e);
+			if (e instanceof Error) {
+				throw e;
+			}
+		}
 		return created;
 	}
 
@@ -207,7 +216,6 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		if (sub != null) {
 			sub.cancel();
 		}
-		highestInboundSeq.remove(remotePeerId);
 	}
 
 	@Override
@@ -246,6 +254,9 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 							Value value;
 							synchronized (slot) {
 								SignalMessage snapshot = slot.mergeForSnapshot(message);
+								if (snapshot == null) {
+									return CompletableFuture.completedFuture(null);
+								}
 								byte[] encoded = encodeFittingBudget(snapshot);
 								int seq = slot.nextSequence++;
 								value = Value.encryptedBuilder()
@@ -255,7 +266,16 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 										.data(encoded)
 										.build();
 							}
-							return node.storeValue(value).thenApply(ignored2 -> null);
+							return node.storeValue(value).thenCompose(result -> {
+								if (result == null || !result.isAnnounced()) {
+									String status = result != null ? String.valueOf(result.status()) : "null";
+									return CompletableFuture.failedFuture(new ChannelException(
+											ChannelException.ErrorCode.SIGNALING_ERROR,
+											"DHT signaling value was not announced to any node (status="
+													+ status + ")"));
+								}
+								return CompletableFuture.completedFuture(null);
+							});
 						});
 					});
 			slot.sendChain = next;
@@ -376,7 +396,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 					.endOfCandidates(message.isEndOfCandidates())
 					.alpn(message.getAlpn())
 					.tieBreaker(message.getTieBreaker())
-					.reasonCode(message.getReasonCode());
+					.reasonCode(message.getReasonCode())
+					.createdAt(message.getCreatedAt());
 			if (message.getIceUfrag() != null && message.getIcePassword() != null) {
 				b.iceCredentials(message.getIceUfrag(), message.getIcePassword());
 			}
@@ -426,8 +447,12 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			this.identity = identity;
 		}
 
-		SignalMessage mergeForSnapshot(SignalMessage incoming) {
+		@Nullable SignalMessage mergeForSnapshot(SignalMessage incoming) {
 			if (incoming.getType() == SignalType.CLOSE) {
+				if (activeSessionId != null && !Arrays.equals(activeSessionId, incoming.getSessionId())) {
+					// Do not let a late CLOSE for an older session clobber a newer active session's slot.
+					return null;
+				}
 				activeSessionId = null;
 				baseSessionMessage = null;
 				accumulatedCandidates.clear();
@@ -443,8 +468,11 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 				return incoming;
 			}
 			// CANDIDATES update: coalesce with active OFFER/ANSWER snapshot so overwrite keeps credentials+candidates.
-			if (baseSessionMessage != null && activeSessionId != null
-					&& Arrays.equals(activeSessionId, incoming.getSessionId())) {
+			if (activeSessionId != null && !Arrays.equals(activeSessionId, incoming.getSessionId())) {
+				// Ignore late trickle candidates belonging to a superseded session.
+				return null;
+			}
+			if (baseSessionMessage != null && activeSessionId != null) {
 				accumulatedCandidates.addAll(incoming.getCandidates());
 				endOfCandidates = endOfCandidates || incoming.isEndOfCandidates();
 				SignalMessage.Builder b = SignalMessage.builder(baseSessionMessage.getType(), activeSessionId)
@@ -452,7 +480,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 						.candidates(new ArrayList<>(accumulatedCandidates))
 						.endOfCandidates(endOfCandidates)
 						.alpn(baseSessionMessage.getAlpn())
-						.tieBreaker(baseSessionMessage.getTieBreaker());
+						.tieBreaker(baseSessionMessage.getTieBreaker())
+						.createdAt(baseSessionMessage.getCreatedAt());
 				if (baseSessionMessage.getIceUfrag() != null && baseSessionMessage.getIcePassword() != null) {
 					b.iceCredentials(baseSessionMessage.getIceUfrag(), baseSessionMessage.getIcePassword());
 				}

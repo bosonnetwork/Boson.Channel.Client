@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
+import io.bosonnetwork.AnnounceResult;
 import io.bosonnetwork.Id;
 import io.bosonnetwork.Node;
 import io.bosonnetwork.Subscription;
@@ -241,6 +242,131 @@ class DhtSignalingChannelTest {
 		assertTrue(decoded.getCandidates().size() < candidates.size());
 	}
 
+	@Test
+	void failsSendWhenDhtStoreReturnsNoTargets() {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+		dht.nextAnnounceResult = AnnounceResult.of(List.of()); // NO_TARGETS
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 30))
+					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+					.certFingerprint(fillBytes(32, 31))
+					.tieBreaker(42L)
+					.build();
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> ch.send(bob.getId(), offer).join());
+			assertTrue(ex.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR,
+					((ChannelException) ex.getCause()).getCode());
+		}
+	}
+
+	@Test
+	void allowsSubscribeRetryAfterSynchronousFailure() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+		dht.nextSubscribeThrow = new IllegalStateException("DHT node is not running");
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> ch.subscribePeer(bob.getId()).join());
+			assertTrue(ex.getCause() instanceof IllegalStateException);
+
+			// Subsequent retry must invoke node.subscribeValue again instead of returning a wedged future.
+			dht.nextSubscribeThrow = null;
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(2, dht.subscribeCalls.get());
+		}
+	}
+
+	@Test
+	void ignoresLateCloseAndCandidatesForSupersededSession() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		var aliceToBobSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
+		byte[] session1 = fillBytes(16, 40);
+		byte[] session2 = fillBytes(16, 41);
+		byte[] fp = fillBytes(32, 42);
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, session1)
+					.iceCredentials("ufrag1", "password1111111111111111")
+					.certFingerprint(fp)
+					.tieBreaker(11L)
+					.createdAt(1_700_000_000L)
+					.build();
+			SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, session2)
+					.iceCredentials("ufrag2", "password2222222222222222")
+					.certFingerprint(fp)
+					.tieBreaker(22L)
+					.createdAt(1_700_000_010L)
+					.build();
+			ch.send(bob.getId(), offer1).get(5, TimeUnit.SECONDS);
+			ch.send(bob.getId(), offer2).get(5, TimeUnit.SECONDS);
+			int storesAfterOffer2 = dht.storeCalls.get();
+
+			// Late CLOSE and CANDIDATES for session1 must not overwrite session2's active DHT snapshot.
+			ch.send(bob.getId(), SignalMessage.builder(SignalType.CLOSE, session1).reasonCode(0).build())
+					.get(5, TimeUnit.SECONDS);
+			ch.send(bob.getId(), SignalMessage.builder(SignalType.CANDIDATES, session1)
+					.endOfCandidates(true).build())
+					.get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterOffer2, dht.storeCalls.get());
+
+			// Trickle candidates for session2 must still coalesce cleanly with session2's OFFER + createdAt.
+			SignalCandidate cand2 = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2130706431L,
+					new InetSocketAddress(InetAddress.getByName("192.0.2.20"), 5050));
+			ch.send(bob.getId(), SignalMessage.builder(SignalType.CANDIDATES, session2)
+					.addCandidate(cand2).endOfCandidates(true).build())
+					.get(5, TimeUnit.SECONDS);
+
+			Value stored = dht.stored.get(aliceToBobSlot.getId());
+			SignalMessage decoded = SignalCodec.decode(stored.decryptData(bob));
+			assertEquals(SignalType.OFFER, decoded.getType());
+			assertArrayEquals(session2, decoded.getSessionId());
+			assertEquals(1_700_000_010L, decoded.getCreatedAt());
+			assertEquals(1, decoded.getCandidates().size());
+		}
+	}
+
+	@Test
+	void preservesKnownSequenceNumberAcrossUnsubscribeAndResubscribe() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 50))
+				.iceCredentials("ufragB", "passwordBBBBBBBBBBBBBBBB")
+				.certFingerprint(fillBytes(32, 51))
+				.tieBreaker(77L)
+				.build();
+		Value valSeq5 = encryptedValue(bobToAliceSlot, alice.getId(), 5, offer);
+		dht.stored.put(bobToAliceSlot.getId(), valSeq5);
+
+		List<SignalMessage> received = new CopyOnWriteArrayList<>();
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			ch.onMessage((from, msg) -> received.add(msg));
+
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(-1, dht.lastKnownSeq.get());
+			assertEquals(1, received.size());
+
+			// Unsubscribe and resubscribe must pass knownSequenceNumber=5 and not replay the old offer.
+			ch.unsubscribePeer(bob.getId());
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(5, dht.lastKnownSeq.get());
+			assertEquals(1, received.size(), "Old DHT offer at seq=5 must not be replayed on resubscribe");
+		}
+	}
+
 	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg) {
 		return Value.encryptedBuilder()
 				.identity(slotIdentity)
@@ -255,8 +381,12 @@ class DhtSignalingChannelTest {
 		final Map<Id, SubscriptionListener<Value>> listeners = new ConcurrentHashMap<>();
 		final AtomicInteger subscribeCalls = new AtomicInteger();
 		final AtomicInteger storeCalls = new AtomicInteger();
+		final AtomicInteger lastKnownSeq = new AtomicInteger(-99);
 		final AtomicBoolean lastCancelled = new AtomicBoolean();
 		volatile CompletableFuture<Void> subscribeGate = CompletableFuture.completedFuture(null);
+		volatile AnnounceResult nextAnnounceResult = AnnounceResult.of(List.of(
+				new AnnounceResult.Target(Id.random(), AnnounceResult.Outcome.ACKNOWLEDGED, null)));
+		volatile RuntimeException nextSubscribeThrow;
 
 		@SuppressWarnings("unchecked")
 		Node asNode() {
@@ -273,15 +403,24 @@ class DhtSignalingChannelTest {
 								Value val = (Value) args[0];
 								storeCalls.incrementAndGet();
 								stored.put(val.getId(), val);
-								return CompletableFuture.completedFuture(null);
+								return CompletableFuture.completedFuture(nextAnnounceResult);
 							}
 							case "subscribeValue": {
+								subscribeCalls.incrementAndGet();
+								if (nextSubscribeThrow != null) {
+									throw nextSubscribeThrow;
+								}
 								Id id = (Id) args[0];
+								int knownSeq = args.length == 3 ? (Integer) args[1] : -1;
+								lastKnownSeq.set(knownSeq);
 								SubscriptionListener<Value> listener =
 										(SubscriptionListener<Value>) args[args.length - 1];
-								subscribeCalls.incrementAndGet();
 								return subscribeGate.thenApply(ignored -> {
 									listeners.put(id, listener);
+									Value existing = stored.get(id);
+									if (existing != null && existing.getSequenceNumber() > knownSeq) {
+										listener.onUpdate(existing);
+									}
 									Subscription sub = new Subscription() {
 										private volatile boolean cancelled;
 
