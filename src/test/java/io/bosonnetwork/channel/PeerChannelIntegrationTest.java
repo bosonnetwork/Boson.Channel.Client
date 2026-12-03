@@ -1442,6 +1442,232 @@ class PeerChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void queuedOfferRetainsRefreshedOfferSnapshotsAndSurvivesEnqueuePromotionRace() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		byte[] fp = new byte[SignalMessage.FINGERPRINT_BYTES];
+		Arrays.fill(fp, (byte) 0x55);
+
+		// 1. Refreshed cumulative OFFER snapshot arriving while queued must merge candidates + eoc.
+		List<BiConsumer<Id, SignalMessage>> bobSinks = new CopyOnWriteArrayList<>();
+		SignalingChannel manualSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				bobSinks.add(listener);
+				return () -> bobSinks.remove(listener);
+			}
+		};
+
+		byte[] sid1 = new byte[SignalMessage.SESSION_ID_BYTES];
+		Arrays.fill(sid1, (byte) 0x61);
+		byte[] sid2 = new byte[SignalMessage.SESSION_ID_BYTES];
+		Arrays.fill(sid2, (byte) 0x62);
+		CompletableFuture<SignalMessage> promotedOffer2 = new CompletableFuture<>();
+
+		try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, manualSig)
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					if (Arrays.equals(sid2, offer.getSessionId())) {
+						promotedOffer2.complete(offer);
+					}
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+			BiConsumer<Id, SignalMessage> sink = bobSinks.get(0);
+			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, sid1)
+					.iceCredentials("ufrag1", "password1111111111111111")
+					.certFingerprint(fp)
+					.tieBreaker(10L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+			SignalMessage offer2Initial = SignalMessage.builder(SignalType.OFFER, sid2)
+					.iceCredentials("ufrag2", "password2222222222222222")
+					.certFingerprint(fp)
+					.tieBreaker(20L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+			SignalCandidate cand = new SignalCandidate(1, CandidateType.HOST,
+					io.bosonnetwork.ice.TransportType.UDP, 2130706431L,
+					new InetSocketAddress(InetAddress.getByName("192.0.2.99"), 54321));
+			SignalMessage offer2Refreshed = SignalMessage.builder(SignalType.OFFER, sid2)
+					.iceCredentials("ufrag2", "password2222222222222222")
+					.certFingerprint(fp)
+					.addCandidate(cand)
+					.endOfCandidates(true)
+					.tieBreaker(20L)
+					.createdAt(System.currentTimeMillis() / 1000L)
+					.build();
+
+			sink.accept(aliceId, offer1);
+			sink.accept(aliceId, offer2Initial);
+			sink.accept(aliceId, offer2Refreshed);
+			sink.accept(aliceId, SignalMessage.builder(SignalType.CLOSE, sid1).reasonCode(0).build());
+
+			SignalMessage got = promotedOffer2.get(5, TimeUnit.SECONDS);
+			assertEquals(1, got.getCandidates().size(),
+					"Refreshed OFFER snapshot must merge candidates into queued offer before promotion");
+			assertTrue(got.isEndOfCandidates(),
+					"Refreshed OFFER snapshot must preserve endOfCandidates into queued offer");
+
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 2. Concurrent enqueue of offerB while offerA finishes must never drop offerB.
+		List<BiConsumer<Id, SignalMessage>> raceSinks = new CopyOnWriteArrayList<>();
+		SignalingChannel raceSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				raceSinks.add(listener);
+				return () -> raceSinks.remove(listener);
+			}
+		};
+
+		for (int i = 0; i < 20; i++) {
+			byte[] sidA = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sidA, (byte) (0x80 + i));
+			byte[] sidB = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sidB, (byte) (0xA0 + i));
+			CompletableFuture<Boolean> sawB = new CompletableFuture<>();
+			raceSinks.clear();
+
+			try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, raceSig)
+					.config(loopbackConfig())
+					.incomingHandler((from, offer) -> {
+						if (Arrays.equals(sidB, offer.getSessionId())) {
+							sawB.complete(true);
+						}
+						return new PeerChannelListener() {};
+					})
+					.build()) {
+				BiConsumer<Id, SignalMessage> sink = raceSinks.get(0);
+				long nowSec = System.currentTimeMillis() / 1000L;
+				SignalMessage offerA = SignalMessage.builder(SignalType.OFFER, sidA)
+						.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+						.certFingerprint(fp)
+						.tieBreaker(100L + i)
+						.createdAt(nowSec)
+						.build();
+				SignalMessage offerB = SignalMessage.builder(SignalType.OFFER, sidB)
+						.iceCredentials("ufragB", "passwordBBBBBBBBBBBBBBBB")
+						.certFingerprint(fp)
+						.tieBreaker(200L + i)
+						.createdAt(nowSec)
+						.build();
+
+				sink.accept(aliceId, offerA);
+				CountDownLatch go = new CountDownLatch(1);
+				CompletableFuture<Void> tCloseA = CompletableFuture.runAsync(() -> {
+					try {
+						go.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					sink.accept(aliceId, SignalMessage.builder(SignalType.CLOSE, sidA).reasonCode(0).build());
+				});
+				CompletableFuture<Void> tOfferB = CompletableFuture.runAsync(() -> {
+					try {
+						go.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					sink.accept(aliceId, offerB);
+				});
+				go.countDown();
+				CompletableFuture.allOf(tCloseA, tOfferB).get(5, TimeUnit.SECONDS);
+				assertTrue(sawB.get(5, TimeUnit.SECONDS),
+						"Queued offerB must never be dropped when enqueue races with offerA completion (iter=" + i + ")");
+
+				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+		}
+
+		// 3. Retransmitted empty OFFER arriving while a queued entry already has CANDIDATES + eoc
+		//    must preserve those queued candidates even when racing with promotion.
+		SignalCandidate queuedCand = new SignalCandidate(1, CandidateType.HOST,
+				io.bosonnetwork.ice.TransportType.UDP, 2130706431L,
+				new InetSocketAddress(InetAddress.getByName("192.0.2.101"), 55555));
+		for (int i = 0; i < 20; i++) {
+			byte[] sidA = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sidA, (byte) (0x40 + i));
+			byte[] sidB = new byte[SignalMessage.SESSION_ID_BYTES];
+			Arrays.fill(sidB, (byte) (0xC0 + i));
+			CompletableFuture<SignalMessage> admittedB = new CompletableFuture<>();
+			raceSinks.clear();
+
+			try (PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, raceSig)
+					.config(loopbackConfig())
+					.incomingHandler((from, offer) -> {
+						if (Arrays.equals(sidB, offer.getSessionId())) {
+							admittedB.complete(offer);
+						}
+						return new PeerChannelListener() {};
+					})
+					.build()) {
+				BiConsumer<Id, SignalMessage> sink = raceSinks.get(0);
+				long nowSec = System.currentTimeMillis() / 1000L;
+				SignalMessage offerA = SignalMessage.builder(SignalType.OFFER, sidA)
+						.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+						.certFingerprint(fp)
+						.tieBreaker(300L + i)
+						.createdAt(nowSec)
+						.build();
+				SignalMessage offerBEmpty = SignalMessage.builder(SignalType.OFFER, sidB)
+						.iceCredentials("ufragB", "passwordBBBBBBBBBBBBBBBB")
+						.certFingerprint(fp)
+						.tieBreaker(400L + i)
+						.createdAt(nowSec)
+						.build();
+				SignalMessage candsB = SignalMessage.builder(SignalType.CANDIDATES, sidB)
+						.addCandidate(queuedCand)
+						.endOfCandidates(true)
+						.build();
+
+				sink.accept(aliceId, offerA);
+				sink.accept(aliceId, offerBEmpty);
+				sink.accept(aliceId, candsB);
+
+				CountDownLatch go = new CountDownLatch(1);
+				CompletableFuture<Void> tCloseA = CompletableFuture.runAsync(() -> {
+					try {
+						go.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					sink.accept(aliceId, SignalMessage.builder(SignalType.CLOSE, sidA).reasonCode(0).build());
+				});
+				CompletableFuture<Void> tRetransmitB = CompletableFuture.runAsync(() -> {
+					try {
+						go.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+					sink.accept(aliceId, offerBEmpty);
+				});
+				go.countDown();
+				CompletableFuture.allOf(tCloseA, tRetransmitB).get(5, TimeUnit.SECONDS);
+
+				SignalMessage gotB = admittedB.get(5, TimeUnit.SECONDS);
+				assertEquals(1, gotB.getCandidates().size(),
+						"Retransmitted empty OFFER must not discard queued CANDIDATES during promotion (iter=" + i + ")");
+				assertTrue(gotB.isEndOfCandidates(),
+						"Retransmitted empty OFFER must not discard queued endOfCandidates (iter=" + i + ")");
+
+				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static CompletableFuture<byte[]> readAllStream(PeerStream stream) {
