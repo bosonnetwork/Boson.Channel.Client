@@ -358,26 +358,65 @@ public final class PeerChannelManager implements AutoCloseable {
 			return;
 		}
 
-		// If this session is already queued behind an active negotiation, merge the retransmitted
-		// OFFER directly under negotiationLock without claiming a separate admittingOffers entry.
-		if (updateQueuedInboundOffer(fromPeerId, key, offer)) {
-			return;
-		}
-
-		AdmittingOffer mine = new AdmittingOffer(fromPeerId);
-		AdmittingOffer existingAdmitting = admittingOffers.putIfAbsent(key, mine);
-		if (existingAdmitting != null) {
-			if (!bufferIntoAdmitting(existingAdmitting, fromPeerId, offer)) {
-				PeerChannel concurrent = channelsBySession.get(key);
-				if (concurrent != null && concurrent.getRemotePeerId().equals(fromPeerId)) {
-					forwardOfferCandidates(concurrent, offer);
-				} else if (!updateQueuedInboundOffer(fromPeerId, key, offer)
-						&& !bufferForAdmittingSession(fromPeerId, key, offer)) {
-					PeerChannel late = channelsBySession.get(key);
-					if (late != null && late.getRemotePeerId().equals(fromPeerId)) {
-						forwardOfferCandidates(late, offer);
+		PeerChannel forwardTo = null;
+		AdmittingOffer mine = null;
+		GlareResolution glare = null;
+		synchronized (negotiationLock) {
+			if (closed) {
+				return;
+			}
+			PeerChannel existing = channelsBySession.get(key);
+			if (existing != null) {
+				if (existing.getRemotePeerId().equals(fromPeerId)) {
+					forwardTo = existing;
+				}
+			} else {
+				AdmittingOffer existingAdmitting = admittingOffers.get(key);
+				if (existingAdmitting != null) {
+					if (bufferIntoAdmitting(existingAdmitting, fromPeerId, offer)) {
+						return;
+					}
+					admittingOffers.remove(key, existingAdmitting);
+					existing = channelsBySession.get(key);
+					if (existing != null) {
+						if (existing.getRemotePeerId().equals(fromPeerId)) {
+							forwardTo = existing;
+						}
 					}
 				}
+				if (forwardTo == null) {
+					PeerNegotiationState existingState = negotiationsByPeer.get(fromPeerId);
+					if (existingState != null) {
+						for (QueuedInboundOffer queued : existingState.inboundQueue) {
+							if (queued.key.equals(key)) {
+								queued.mergeCandidates(offer);
+								return;
+							}
+						}
+					}
+					PeerNegotiationState state = existingState != null
+							? existingState
+							: negotiationsByPeer.computeIfAbsent(fromPeerId, k -> new PeerNegotiationState());
+					glare = resolveGlareOrReserveInboundLocked(state, fromPeerId, key, offer);
+					if (!glare.localWon && !glare.deferred) {
+						// Only claim admittingOffers when actually admitting now; deferred offers go
+						// straight into inboundQueue under negotiationLock with zero handoff gap.
+						mine = new AdmittingOffer(fromPeerId);
+						admittingOffers.put(key, mine);
+					}
+				}
+			}
+		}
+
+		if (forwardTo != null) {
+			forwardOfferCandidates(forwardTo, offer);
+			return;
+		}
+		if (glare == null || mine == null) {
+			if (glare != null && glare.localWon) {
+				log.debug("Glare with {}: local offer wins; ignoring remote offer", fromPeerId);
+			} else if (glare != null && glare.deferred) {
+				log.debug("Deferring incoming OFFER from {} behind active negotiation", fromPeerId);
 			}
 			return;
 		}
@@ -385,25 +424,6 @@ public final class PeerChannelManager implements AutoCloseable {
 		boolean inboundReserved = false;
 		boolean inboundHandedOff = false;
 		try {
-			PeerChannel existingAfterClaim = channelsBySession.get(key);
-			if (existingAfterClaim != null) {
-				if (existingAfterClaim.getRemotePeerId().equals(fromPeerId)) {
-					forwardOfferCandidates(existingAfterClaim, offer);
-				}
-				return;
-			}
-
-			// Simultaneous-open glare detection; if no active outbound offer exists, reserve the single
-			// inbound negotiation slot atomically (or queue if another negotiation for this peer is active).
-			GlareResolution glare = resolveGlareOrReserveInbound(fromPeerId, key, offer, mine);
-			if (glare.localWon) {
-				log.debug("Glare with {}: local offer wins; ignoring remote offer", fromPeerId);
-				return;
-			}
-			if (glare.deferred) {
-				log.debug("Deferring incoming OFFER from {} behind active negotiation", fromPeerId);
-				return;
-			}
 			if (glare.yieldedOutbound != null) {
 				PendingOutbound outbound = glare.yieldedOutbound;
 				PeerChannel localOfferChannel = outbound.channel;
@@ -499,14 +519,6 @@ public final class PeerChannelManager implements AutoCloseable {
 					forwardOfferCandidates(admitted, sig);
 				} else {
 					admitted.handleSignal(sig);
-				}
-			}
-		} else {
-			for (SignalMessage sig : extra) {
-				if (sig.getType() == SignalType.OFFER
-						|| sig.getType() == SignalType.CANDIDATES
-						|| sig.getType() == SignalType.CLOSE) {
-					updateQueuedInboundOffer(fromPeerId, key, sig);
 				}
 			}
 		}
@@ -777,84 +789,44 @@ public final class PeerChannelManager implements AutoCloseable {
 		}
 	}
 
-	private GlareResolution resolveGlareOrReserveInbound(Id remotePeerId, SessionKey key,
-			SignalMessage offer, AdmittingOffer mine) {
-		synchronized (negotiationLock) {
-			PeerNegotiationState state = negotiationsByPeer.computeIfAbsent(
-					remotePeerId, k -> new PeerNegotiationState());
-			if (state.outboundActive) {
-				PendingOutbound head = state.outboundQueue.peekFirst();
-				if (head != null && head.channel != null && !head.claimed.get()) {
-					PeerChannel localOfferChannel = head.channel;
-					if (localWinsGlare(localOfferChannel.getTieBreaker(), localPeerId,
-							offer.getTieBreaker(), remotePeerId)) {
-						return GlareResolution.LOCAL_WINS;
-					}
-					if (head.claimed.compareAndSet(false, true)) {
-						// Keep head active until replacement answerer finishes negotiating so
-						// queued opens and offers for the same peer remain serialized behind it.
-						return new GlareResolution(false, false, head);
-					}
-				} else if (head != null && head.claimed.get()) {
-					// Glare replacement answerer is currently negotiating; serialize this distinct offer.
-					deferOfferToInboundQueueLocked(state, remotePeerId, key, offer, mine);
-					return GlareResolution.DEFERRED;
+	private GlareResolution resolveGlareOrReserveInboundLocked(PeerNegotiationState state,
+			Id remotePeerId, SessionKey key, SignalMessage offer) {
+		if (state.outboundActive) {
+			PendingOutbound head = state.outboundQueue.peekFirst();
+			if (head != null && head.channel != null && !head.claimed.get()) {
+				PeerChannel localOfferChannel = head.channel;
+				if (localWinsGlare(localOfferChannel.getTieBreaker(), localPeerId,
+						offer.getTieBreaker(), remotePeerId)) {
+					return GlareResolution.LOCAL_WINS;
 				}
-			}
-			if (state.inboundActive) {
-				deferOfferToInboundQueueLocked(state, remotePeerId, key, offer, mine);
+				if (head.claimed.compareAndSet(false, true)) {
+					// Keep head active until replacement answerer finishes negotiating so
+					// queued opens and offers for the same peer remain serialized behind it.
+					return new GlareResolution(false, false, head);
+				}
+			} else if (head != null && head.claimed.get()) {
+				// Glare replacement answerer is currently negotiating; serialize this distinct offer.
+				enqueueOrUpdateInboundOfferLocked(state, remotePeerId, key, offer);
 				return GlareResolution.DEFERRED;
 			}
-			state.inboundActive = true;
-			return GlareResolution.NONE;
 		}
+		if (state.inboundActive) {
+			enqueueOrUpdateInboundOfferLocked(state, remotePeerId, key, offer);
+			return GlareResolution.DEFERRED;
+		}
+		state.inboundActive = true;
+		return GlareResolution.NONE;
 	}
 
-	private void deferOfferToInboundQueueLocked(PeerNegotiationState state,
-			Id fromPeerId, SessionKey key, SignalMessage offer, AdmittingOffer mine) {
-		// Retire `mine` from admittingOffers atomically under negotiationLock before making the
-		// queued offer visible for promotion, folding any buffered OFFER/CANDIDATES/CLOSE updates
-		// into the queued entry first.
-		List<SignalMessage> extra;
-		boolean canceled;
-		synchronized (mine) {
-			mine.done = true;
-			admittingOffers.remove(key, mine);
-			canceled = mine.closed;
-			extra = mine.deferred.isEmpty() ? List.of() : new ArrayList<>(mine.deferred);
-		}
-		if (canceled) {
-			for (QueuedInboundOffer existing : state.inboundQueue) {
-				if (existing.key.equals(key)) {
-					state.inboundQueue.remove(existing);
-					break;
-				}
-			}
-			return;
-		}
-		QueuedInboundOffer queued = enqueueOrUpdateInboundOfferLocked(state, fromPeerId, key, offer);
-		for (SignalMessage sig : extra) {
-			if (sig.getType() == SignalType.CLOSE) {
-				state.inboundQueue.remove(queued);
-				return;
-			}
-			if (sig.getType() == SignalType.OFFER || sig.getType() == SignalType.CANDIDATES) {
-				queued.mergeCandidates(sig);
-			}
-		}
-	}
-
-	private static QueuedInboundOffer enqueueOrUpdateInboundOfferLocked(PeerNegotiationState state,
+	private static void enqueueOrUpdateInboundOfferLocked(PeerNegotiationState state,
 			Id fromPeerId, SessionKey key, SignalMessage offer) {
 		for (QueuedInboundOffer existing : state.inboundQueue) {
 			if (existing.key.equals(key)) {
 				existing.mergeCandidates(offer);
-				return existing;
+				return;
 			}
 		}
-		QueuedInboundOffer added = new QueuedInboundOffer(fromPeerId, key, offer);
-		state.inboundQueue.addLast(added);
-		return added;
+		state.inboundQueue.addLast(new QueuedInboundOffer(fromPeerId, key, offer));
 	}
 
 	/**
