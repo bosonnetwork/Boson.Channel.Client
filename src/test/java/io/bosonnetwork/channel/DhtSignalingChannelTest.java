@@ -91,7 +91,8 @@ class DhtSignalingChannelTest {
 		SignalCandidate srflxCand = new SignalCandidate(1, CandidateType.SERVER_REFLEXIVE, TransportType.UDP,
 				1694498815L, new InetSocketAddress(InetAddress.getByName("203.0.113.10"), 6000));
 
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fp)
@@ -142,7 +143,8 @@ class DhtSignalingChannelTest {
 		CompletableFuture<Void> releaseSubscribe = new CompletableFuture<>();
 		dht.subscribeGate = releaseSubscribe;
 
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			// Two concurrent subscribePeer calls must coalesce into one node.subscribeValue call.
 			CompletableFuture<Void> sub1 = ch.subscribePeer(bob.getId());
 			CompletableFuture<Void> sub2 = ch.subscribePeer(bob.getId());
@@ -249,7 +251,8 @@ class DhtSignalingChannelTest {
 		FakeDhtNode dht = new FakeDhtNode();
 		dht.nextAnnounceResult = AnnounceResult.of(List.of()); // NO_TARGETS
 
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 30))
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fillBytes(32, 31))
@@ -270,7 +273,8 @@ class DhtSignalingChannelTest {
 		FakeDhtNode dht = new FakeDhtNode();
 		dht.nextSubscribeThrow = new IllegalStateException("DHT node is not running");
 
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> ch.subscribePeer(bob.getId()).join());
 			assertTrue(ex.getCause() instanceof IllegalStateException);
@@ -294,7 +298,8 @@ class DhtSignalingChannelTest {
 		byte[] session2 = fillBytes(16, 41);
 		byte[] fp = fillBytes(32, 42);
 
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, session1)
 					.iceCredentials("ufrag1", "password1111111111111111")
 					.certFingerprint(fp)
@@ -352,7 +357,8 @@ class DhtSignalingChannelTest {
 		dht.stored.put(bobToAliceSlot.getId(), valSeq5);
 
 		List<SignalMessage> received = new CopyOnWriteArrayList<>();
-		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			ch.onMessage((from, msg) -> received.add(msg));
 
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
@@ -364,6 +370,78 @@ class DhtSignalingChannelTest {
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
 			assertEquals(5, dht.lastKnownSeq.get());
 			assertEquals(1, received.size(), "Old DHT offer at seq=5 must not be replayed on resubscribe");
+
+			// Explicit resetInboundSequence allows resubscribing from -1.
+			ch.unsubscribePeer(bob.getId());
+			ch.resetInboundSequence(bob.getId());
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(-1, dht.lastKnownSeq.get());
+		}
+	}
+
+	@Test
+	void recoversWhenExpiredDhtSlotRestartsSequence() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		var aliceToBobSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
+		long t1 = DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 100L;
+		long t2 = DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 5_000L;
+
+		List<SignalMessage> bobReceived = new CopyOnWriteArrayList<>();
+		try (DhtSignalingChannel bobCh = new DhtSignalingChannel(dht.asNode(), bob, () -> t1)) {
+			bobCh.onMessage((from, msg) -> bobReceived.add(msg));
+			bobCh.subscribePeer(alice.getId()).get(5, TimeUnit.SECONDS);
+
+			// First generation: Alice publishes at epoch floor t1 (seq=100) and Bob receives it.
+			try (DhtSignalingChannel aliceRun1 = new DhtSignalingChannel(dht.asNode(), alice, () -> t1)) {
+				SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 60))
+						.iceCredentials("ufrag1", "password1111111111111111")
+						.certFingerprint(fillBytes(32, 61))
+						.tieBreaker(10L)
+						.createdAt(t1)
+						.build();
+				aliceRun1.send(bob.getId(), offer1).get(5, TimeUnit.SECONDS);
+				Value stored1 = dht.stored.get(aliceToBobSlot.getId());
+				assertEquals(100, stored1.getSequenceNumber());
+				dht.deliver(aliceToBobSlot.getId(), stored1);
+				assertEquals(1, bobReceived.size());
+			}
+
+			// DHT value expires and Bob resubscribes with cached watermark 100.
+			dht.stored.clear();
+			bobCh.unsubscribePeer(alice.getId());
+			bobCh.subscribePeer(alice.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(100, dht.lastKnownSeq.get());
+
+			// Alice restarts later at t2; epoch floor (5000) exceeds Bob's watermark (100).
+			try (DhtSignalingChannel aliceRun2 = new DhtSignalingChannel(dht.asNode(), alice, () -> t2)) {
+				SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 62))
+						.iceCredentials("ufrag2", "password2222222222222222")
+						.certFingerprint(fillBytes(32, 63))
+						.tieBreaker(20L)
+						.createdAt(t2)
+						.build();
+				aliceRun2.send(bob.getId(), offer2).get(5, TimeUnit.SECONDS);
+				Value stored2 = dht.stored.get(aliceToBobSlot.getId());
+				assertEquals(5_000, stored2.getSequenceNumber());
+				dht.deliver(aliceToBobSlot.getId(), stored2);
+				assertEquals(2, bobReceived.size(),
+						"Fresh offer after DHT expiry must exceed long-running receiver's old watermark");
+			}
+
+			// Also verify newer createdAt generation recovery when a non-epoch peer restarts at seq=0.
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 64))
+					.iceCredentials("ufrag3", "password3333333333333333")
+					.certFingerprint(fillBytes(32, 65))
+					.tieBreaker(30L)
+					.createdAt(t2 + 60L)
+					.build();
+			dht.deliver(aliceToBobSlot.getId(), encryptedValue(aliceToBobSlot, bob.getId(), 0, offer3));
+			assertEquals(3, bobReceived.size(),
+					"Strictly newer createdAt must be accepted as a new slot generation even at seq=0");
 		}
 	}
 

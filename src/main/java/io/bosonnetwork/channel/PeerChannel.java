@@ -1610,11 +1610,13 @@ public final class PeerChannel implements AutoCloseable {
 		maybeEvictStream(stream);
 	}
 
-	private void maybeEvictStream(PeerStream stream) {
+	private boolean maybeEvictStream(PeerStream stream) {
 		if (stream.isFullyTerminated()) {
-			streams.remove(stream.getId(), stream);
+			boolean removed = streams.remove(stream.getId(), stream);
 			streamsWithPendingWrites.remove(stream.getId());
+			return removed;
 		}
+		return false;
 	}
 
 	private void driveQuicSend() {
@@ -1794,11 +1796,21 @@ public final class PeerChannel implements AutoCloseable {
 
 	void enqueueStreamRead(PeerStream stream, CompletableFuture<byte @Nullable []> future) {
 		runOnChannelContext(() -> {
-			byte[] buffered = stream.bufferedReads.poll();
+			if (future.isDone()) {
+				return;
+			}
+			byte[] buffered = stream.bufferedReads.pollFirst();
 			if (buffered != null) {
 				stream.bufferedReadBytes -= buffered.length;
-				maybeEvictStream(stream);
-				future.complete(buffered);
+				boolean evicted = maybeEvictStream(stream);
+				if (!future.complete(buffered)) {
+					stream.bufferedReads.addFirst(buffered);
+					stream.bufferedReadBytes += buffered.length;
+					if (evicted && !disposed) {
+						streams.putIfAbsent(stream.getId(), stream);
+					}
+					return;
+				}
 				Connection conn = quicConn;
 				if (conn != null && !disposed && state == ChannelState.CONNECTED) {
 					drainStreamRead(conn, stream);

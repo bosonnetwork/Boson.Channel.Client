@@ -1015,6 +1015,156 @@ class PeerChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void canceledBufferedReadPreservesPayload() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		CompletableFuture<PeerChannel> bobChFut = new CompletableFuture<>();
+		CompletableFuture<PeerStream> bobStream = new CompletableFuture<>();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> new PeerChannelListener() {
+					@Override
+					public void onStream(PeerChannel channel, PeerStream stream) {
+						bobChFut.complete(channel);
+						bobStream.complete(stream);
+					}
+				})
+				.build()) {
+
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			PeerStream s = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] payload = "buffered-chunk-must-survive-cancel".getBytes(StandardCharsets.UTF_8);
+			s.write(payload, true).get(5, TimeUnit.SECONDS);
+
+			PeerChannel bobCh = bobChFut.get(10, TimeUnit.SECONDS);
+			PeerStream rx = bobStream.get(10, TimeUnit.SECONDS);
+			// Wait briefly so payload + FIN are already drained into PeerStream.bufferedReads.
+			Thread.sleep(150);
+
+			// Submit an already-canceled read future directly into enqueueStreamRead (reproducing a
+			// cancel occurring while the context task is queued); the buffered payload must survive.
+			CompletableFuture<byte[]> canceled = new CompletableFuture<>();
+			assertTrue(canceled.cancel(true));
+			bobCh.enqueueStreamRead(rx, canceled);
+
+			byte[] got = readAllStream(rx).get(5, TimeUnit.SECONDS);
+			assertArrayEquals(payload, got,
+					"Canceling a buffered read() while queued must not discard buffered payload");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void settlesCurrentOpenWhenNextQueuedOpenThrowsSynchronously() throws Exception {
+		Signature.KeyPair aliceKey = Signature.KeyPair.random();
+		Id aliceId = Id.of(aliceKey.publicKey().bytes());
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.identityPrivateKey(aliceKey.privateKey())
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					// Destroy Alice's identity key before open1 finishes so open2 throws synchronously
+					// inside ChannelCertificate.generate() when the queue advances.
+					aliceKey.privateKey().destroy();
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+
+			CompletableFuture<PeerChannel> open1 = aliceMgr.openChannel(bobId, new PeerChannelListener() {});
+			CompletableFuture<PeerChannel> open2 = aliceMgr.openChannel(bobId, new PeerChannelListener() {});
+
+			// open1 MUST settle cleanly even though open2 throws synchronously during startup.
+			PeerChannel ch1 = open1.get(15, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CONNECTED, ch1.getState());
+
+			// open2 MUST fail cleanly (never hang) and be dequeued.
+			assertThrows(CompletionException.class, () -> open2.join());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void serializesInboundAndOutboundNegotiationsForSamePeer() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		List<SignalMessage> bobToAliceSignals = new CopyOnWriteArrayList<>();
+		InMemorySignalingBus bus = newBus((from, msg) -> {
+			if (from.equals(bobId)) {
+				bobToAliceSignals.add(msg);
+			}
+			return msg;
+		});
+
+		AtomicReference<PeerChannelManager> bobMgrRef = new AtomicReference<>();
+		CompletableFuture<PeerChannel> bobOutboundFuture = new CompletableFuture<>();
+		AtomicInteger aliceIncomingCount = new AtomicInteger();
+
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					aliceIncomingCount.incrementAndGet();
+					return new PeerChannelListener() {};
+				})
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> {
+					// Immediately call openChannel(aliceId) while Bob's inbound answerer handshake is pending.
+					bobMgrRef.get().openChannel(aliceId, new PeerChannelListener() {})
+							.whenComplete((ch, err) -> {
+								if (err != null) {
+									bobOutboundFuture.completeExceptionally(err);
+								} else {
+									bobOutboundFuture.complete(ch);
+								}
+							});
+					return new PeerChannelListener() {};
+				})
+				.build()) {
+			bobMgrRef.set(bobMgr);
+
+			PeerChannel aliceToBob = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			PeerChannel bobToAlice = bobOutboundFuture.get(15, TimeUnit.SECONDS);
+
+			assertEquals(ChannelState.CONNECTED, aliceToBob.getState());
+			assertEquals(ChannelState.CONNECTED, bobToAlice.getState());
+			assertEquals(1, aliceIncomingCount.get());
+
+			// Bob's ANSWER for Alice's offer must be emitted BEFORE Bob's queued outbound OFFER.
+			int firstAnswerIdx = -1;
+			int firstOfferIdx = -1;
+			for (int i = 0; i < bobToAliceSignals.size(); i++) {
+				SignalType t = bobToAliceSignals.get(i).getType();
+				if (t == SignalType.ANSWER && firstAnswerIdx < 0) {
+					firstAnswerIdx = i;
+				} else if (t == SignalType.OFFER && firstOfferIdx < 0) {
+					firstOfferIdx = i;
+				}
+			}
+			assertTrue(firstAnswerIdx >= 0 && firstOfferIdx > firstAnswerIdx,
+					"Bob's ANSWER must precede Bob's deferred outbound OFFER (answerIdx="
+							+ firstAnswerIdx + ", offerIdx=" + firstOfferIdx + ")");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static CompletableFuture<byte[]> readAllStream(PeerStream stream) {

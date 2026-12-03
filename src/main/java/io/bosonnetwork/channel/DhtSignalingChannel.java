@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -73,14 +74,17 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	private static final byte[] SLOT_NONCE_PREFIX = "boson:channel:dht-slot-nonce:v1:".getBytes(StandardCharsets.US_ASCII);
 	private static final byte[] SLOT_PLAINTEXT = "boson:channel:dht-slot:v1".getBytes(StandardCharsets.US_ASCII);
 	private static final int MAX_PLAINTEXT_BYTES = Value.MAX_ENCRYPTED_DATA_BYTES - CryptoBox.MAC_BYTES;
+	// 2025-01-01T00:00:00Z epoch offset for monotonic DHT sequence floors (fits in signed 32-bit int until 2093).
+	static final long SEQUENCE_EPOCH_SECONDS = 1_735_689_600L;
 
 	private final Node node;
 	private final Identity localIdentity;
+	private final LongSupplier clockSeconds;
 	private final List<BiConsumer<Id, SignalMessage>> listeners = new CopyOnWriteArrayList<>();
 	private final Map<Id, OutboundSlot> outboundSlots = new ConcurrentHashMap<>();
 	private final Map<Id, Subscription> subscriptions = new ConcurrentHashMap<>();
 	private final Map<Id, CompletableFuture<Void>> pendingSubscriptions = new ConcurrentHashMap<>();
-	private final Map<Id, Integer> highestInboundSeq = new ConcurrentHashMap<>();
+	private final Map<Id, InboundWatermark> inboundWatermarks = new ConcurrentHashMap<>();
 	private volatile boolean closed;
 
 	/**
@@ -100,8 +104,13 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 * @param localIdentity local peer identity
 	 */
 	public DhtSignalingChannel(Node node, Identity localIdentity) {
+		this(node, localIdentity, () -> System.currentTimeMillis() / 1000L);
+	}
+
+	DhtSignalingChannel(Node node, Identity localIdentity, LongSupplier clockSeconds) {
 		this.node = Objects.requireNonNull(node, "node");
 		this.localIdentity = Objects.requireNonNull(localIdentity, "localIdentity");
+		this.clockSeconds = Objects.requireNonNull(clockSeconds, "clockSeconds");
 	}
 
 	/**
@@ -165,7 +174,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			Signature.KeyPair inboundSlot = deriveSlotKeyPair(
 					localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
 			Id slotId = Id.of(inboundSlot.publicKey().bytes());
-			int knownSeq = highestInboundSeq.getOrDefault(remotePeerId, -1);
+			InboundWatermark wm = inboundWatermarks.get(remotePeerId);
+			int knownSeq = wm != null ? wm.sequence : -1;
 
 			node.subscribeValue(slotId, knownSeq, value -> onInboundValue(remotePeerId, value))
 					.whenComplete((sub, err) -> {
@@ -218,6 +228,17 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 	}
 
+	/**
+	 * Clears the cached inbound sequence watermark for {@code remotePeerId}, allowing a subsequent
+	 * {@link #subscribePeer(Id)} call to accept a new slot generation starting from sequence {@code 0}.
+	 *
+	 * @param remotePeerId remote peer id
+	 */
+	public void resetInboundSequence(Id remotePeerId) {
+		Objects.requireNonNull(remotePeerId, "remotePeerId");
+		inboundWatermarks.remove(remotePeerId);
+	}
+
 	@Override
 	public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
@@ -258,6 +279,10 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 									return CompletableFuture.completedFuture(null);
 								}
 								byte[] encoded = encodeFittingBudget(snapshot);
+								int floor = currentEpochSequenceFloor();
+								if (floor > slot.nextSequence) {
+									slot.nextSequence = floor;
+								}
 								int seq = slot.nextSequence++;
 								value = Value.encryptedBuilder()
 										.identity(slot.identity)
@@ -283,26 +308,42 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 	}
 
+	private int currentEpochSequenceFloor() {
+		long delta = clockSeconds.getAsLong() - SEQUENCE_EPOCH_SECONDS;
+		if (delta <= 0L) {
+			return 0;
+		}
+		return (int) Math.min(delta, Integer.MAX_VALUE - 65_536L);
+	}
+
 	private CompletableFuture<Void> seedSlotSequence(OutboundSlot slot) {
+		int initialFloor = currentEpochSequenceFloor();
+		synchronized (slot) {
+			if (initialFloor > slot.nextSequence) {
+				slot.nextSequence = initialFloor;
+			}
+		}
 		try {
 			return node.findValue(slot.identity.getId()).handle((opt, err) -> {
 				if (err != null) {
-					log.debug("Initial DHT sequence lookup for slot {} failed (starting at 0): {}",
+					log.debug("Initial DHT sequence lookup for slot {} failed (using epoch floor): {}",
 							slot.identity.getId(), err.getMessage());
 					return null;
 				}
 				if (opt != null && opt.isPresent()) {
 					int existingSeq = opt.get().getSequenceNumber();
+					int floor = currentEpochSequenceFloor();
+					int candidate = Math.max(floor, existingSeq + 1);
 					synchronized (slot) {
-						if (existingSeq >= slot.nextSequence) {
-							slot.nextSequence = existingSeq + 1;
+						if (candidate > slot.nextSequence) {
+							slot.nextSequence = candidate;
 						}
 					}
 				}
 				return null;
 			});
 		} catch (RuntimeException e) {
-			log.debug("Initial DHT sequence lookup threw for slot {} (starting at 0): {}",
+			log.debug("Initial DHT sequence lookup threw for slot {} (using epoch floor): {}",
 					slot.identity.getId(), e.getMessage());
 			return CompletableFuture.completedFuture(null);
 		}
@@ -323,7 +364,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 		subscriptions.clear();
 		pendingSubscriptions.clear();
-		highestInboundSeq.clear();
+		inboundWatermarks.clear();
 		outboundSlots.clear();
 		listeners.clear();
 	}
@@ -342,13 +383,20 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		int seq = value.getSequenceNumber();
+		long msgCreatedAt = message.getCreatedAt();
 		boolean[] accepted = {false};
-		highestInboundSeq.compute(remotePeerId, (id, prev) -> {
-			if (prev != null && seq <= prev) {
-				return prev;
+		inboundWatermarks.compute(remotePeerId, (id, prev) -> {
+			if (prev != null && seq <= prev.sequence) {
+				// Accept a lower sequence only when a strictly newer createdAt proves a new slot generation
+				// (e.g., an expired DHT slot restarted by a peer without an epoch sequence floor).
+				boolean newerGeneration = msgCreatedAt > 0L && prev.createdAt > 0L && msgCreatedAt > prev.createdAt;
+				if (!newerGeneration) {
+					return prev;
+				}
 			}
 			accepted[0] = true;
-			return seq;
+			long nextCreatedAt = msgCreatedAt > 0L ? msgCreatedAt : (prev != null ? prev.createdAt : 0L);
+			return new InboundWatermark(seq, nextCreatedAt);
 		});
 		if (!accepted[0]) {
 			log.debug("Ignoring stale or duplicate DHT signaling value from {} (seq={})", remotePeerId, seq);
@@ -432,6 +480,16 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return i;
 		}
 		return -1;
+	}
+
+	private static final class InboundWatermark {
+		final int sequence;
+		final long createdAt;
+
+		InboundWatermark(int sequence, long createdAt) {
+			this.sequence = sequence;
+			this.createdAt = createdAt;
+		}
 	}
 
 	private static final class OutboundSlot {
