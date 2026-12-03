@@ -192,10 +192,10 @@ class DhtSignalingChannelTest {
 		SignalMessage m3 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 11)).reasonCode(3).build();
 		SignalMessage m6 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 12)).reasonCode(6).build();
 
-		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5));
-		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5)); // duplicate
-		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 3, m3)); // stale
-		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, m6)); // newer
+		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5));
+		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5)); // duplicate
+		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 3, m3)); // stale
+		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, m6)); // newer
 
 		assertEquals(2, received.size());
 		assertEquals(5, received.get(0).getReasonCode());
@@ -432,16 +432,26 @@ class DhtSignalingChannelTest {
 						"Fresh offer after DHT expiry must exceed long-running receiver's old watermark");
 			}
 
-			// Also verify newer createdAt generation recovery when a non-epoch peer restarts at seq=0.
+			// A non-epoch peer restarting at seq=0 is filtered by Node.subscribeValue's monotonic watermark
+			// until the receiver explicitly resets and resubscribes from -1.
 			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 64))
 					.iceCredentials("ufrag3", "password3333333333333333")
 					.certFingerprint(fillBytes(32, 65))
 					.tieBreaker(30L)
 					.createdAt(t2 + 60L)
 					.build();
-			dht.deliver(aliceToBobSlot.getId(), encryptedValue(aliceToBobSlot, bob.getId(), 0, offer3));
+			Value resetVal = encryptedValue(aliceToBobSlot, bob.getId(), 0, offer3);
+			dht.stored.put(aliceToBobSlot.getId(), resetVal);
+			dht.deliver(aliceToBobSlot.getId(), resetVal);
+			assertEquals(2, bobReceived.size(),
+					"Monotonic DHT subscription must filter seq=0 below active watermark 5000");
+
+			bobCh.unsubscribePeer(alice.getId());
+			bobCh.resetInboundSequence(alice.getId());
+			bobCh.subscribePeer(alice.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(-1, dht.lastKnownSeq.get());
 			assertEquals(3, bobReceived.size(),
-					"Strictly newer createdAt must be accepted as a new slot generation even at seq=0");
+					"Explicit resetInboundSequence + resubscribe must recover a peer restarted at seq=0");
 		}
 	}
 
@@ -457,6 +467,7 @@ class DhtSignalingChannelTest {
 	private static final class FakeDhtNode {
 		final Map<Id, Value> stored = new ConcurrentHashMap<>();
 		final Map<Id, SubscriptionListener<Value>> listeners = new ConcurrentHashMap<>();
+		final Map<Id, AtomicInteger> subscriptionWatermarks = new ConcurrentHashMap<>();
 		final AtomicInteger subscribeCalls = new AtomicInteger();
 		final AtomicInteger storeCalls = new AtomicInteger();
 		final AtomicInteger lastKnownSeq = new AtomicInteger(-99);
@@ -494,9 +505,12 @@ class DhtSignalingChannelTest {
 								SubscriptionListener<Value> listener =
 										(SubscriptionListener<Value>) args[args.length - 1];
 								return subscribeGate.thenApply(ignored -> {
+									AtomicInteger wm = new AtomicInteger(knownSeq);
 									listeners.put(id, listener);
+									subscriptionWatermarks.put(id, wm);
 									Value existing = stored.get(id);
-									if (existing != null && existing.getSequenceNumber() > knownSeq) {
+									if (existing != null && existing.getSequenceNumber() > wm.get()) {
+										wm.set(existing.getSequenceNumber());
 										listener.onUpdate(existing);
 									}
 									Subscription sub = new Subscription() {
@@ -522,6 +536,7 @@ class DhtSignalingChannelTest {
 											cancelled = true;
 											lastCancelled.set(true);
 											listeners.remove(id, listener);
+											subscriptionWatermarks.remove(id, wm);
 											return CompletableFuture.completedFuture(null);
 										}
 									};
@@ -535,6 +550,15 @@ class DhtSignalingChannelTest {
 		}
 
 		void deliver(Id slotId, Value value) {
+			SubscriptionListener<Value> listener = listeners.get(slotId);
+			AtomicInteger wm = subscriptionWatermarks.get(slotId);
+			if (listener != null && wm != null && value.getSequenceNumber() > wm.get()) {
+				wm.set(value.getSequenceNumber());
+				listener.onUpdate(value);
+			}
+		}
+
+		void deliverRaw(Id slotId, Value value) {
 			SubscriptionListener<Value> listener = listeners.get(slotId);
 			if (listener != null) {
 				listener.onUpdate(value);
