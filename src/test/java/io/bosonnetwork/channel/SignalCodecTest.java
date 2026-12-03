@@ -187,4 +187,73 @@ class SignalCodecTest {
 		assertTrue(decoded.getCandidates().size() >= 15 && decoded.getCandidates().size() < many.size());
 		assertNotEquals(0, decoded.getCandidates().size());
 	}
+
+	@Test
+	void tieBreakerRejectsNegativeOutboundAndDecodesFullUnsigned64BitFromRust() {
+		byte[] sessionId = fillBytes(16, 31);
+		byte[] fp = fillBytes(32, 32);
+		SignalMessage negativeTie = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufrag1234", "password1234567890123456")
+				.certFingerprint(fp)
+				.tieBreaker(-1L)
+				.build();
+		ChannelException encErr = assertThrows(ChannelException.class, () -> SignalCodec.encode(negativeTie));
+		assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, encErr.getCode());
+
+		// Construct raw CBOR map for OFFER with 9: 0xFFFFFFFFFFFFFFFF (Major Type 0 uint64).
+		byte[] ufrag = "ufrag1234".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		byte[] pwd = "password1234567890123456".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+		java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream();
+		raw.write(0xA7); // map(7)
+		raw.write(0x00); raw.write(0x01); // 0: 1 (version)
+		raw.write(0x01); raw.write(0x01); // 1: 1 (OFFER)
+		raw.write(0x02); raw.write(0x50); // 2: bytes(16)
+		raw.writeBytes(sessionId);
+		raw.write(0x03); raw.write(0x60 + ufrag.length); // 3: text(9)
+		raw.writeBytes(ufrag);
+		raw.write(0x04); raw.write(0x78); raw.write(pwd.length); // 4: text(24)
+		raw.writeBytes(pwd);
+		raw.write(0x05); raw.write(0x58); raw.write(fp.length); // 5: bytes(32)
+		raw.writeBytes(fp);
+		raw.write(0x09); raw.write(0x1B); // 9: uint64 (Major Type 0, additional info 27)
+		for (int i = 0; i < 8; i++) {
+			raw.write(0xFF);
+		}
+		SignalMessage decoded = SignalCodec.decode(raw.toByteArray());
+		assertEquals(-1L, decoded.getTieBreaker(), "0xFFFFFFFFFFFFFFFF must decode into Java unsigned long bits");
+
+		// Reject negative CBOR Major Type 1 tieBreaker (0x20 = -1)
+		java.io.ByteArrayOutputStream negRaw = new java.io.ByteArrayOutputStream();
+		negRaw.write(0xA7);
+		negRaw.write(0x00); negRaw.write(0x01);
+		negRaw.write(0x01); negRaw.write(0x01);
+		negRaw.write(0x02); negRaw.write(0x50);
+		negRaw.writeBytes(sessionId);
+		negRaw.write(0x03); negRaw.write(0x60 + ufrag.length);
+		negRaw.writeBytes(ufrag);
+		negRaw.write(0x04); negRaw.write(0x78); negRaw.write(pwd.length);
+		negRaw.writeBytes(pwd);
+		negRaw.write(0x05); negRaw.write(0x58); negRaw.write(fp.length);
+		negRaw.writeBytes(fp);
+		negRaw.write(0x09); negRaw.write(0x20); // 9: -1 (Major Type 1)
+		ChannelException decErr = assertThrows(ChannelException.class, () -> SignalCodec.decode(negRaw.toByteArray()));
+		assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, decErr.getCode());
+	}
+
+	@Test
+	void signalCandidateRejectsPortZeroAndIceServerRejectsUnbracketedIpv6() throws Exception {
+		InetAddress ip = InetAddress.getByName("192.0.2.5");
+		assertThrows(IllegalArgumentException.class, () -> new SignalCandidate(
+				1, CandidateType.HOST, TransportType.UDP, 100L, new InetSocketAddress(ip, 0)));
+
+		byte[] packed = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 100L,
+				new InetSocketAddress(ip, 5000)).pack();
+		packed[packed.length - 2] = 0;
+		packed[packed.length - 1] = 0;
+		assertThrows(IllegalArgumentException.class, () -> SignalCandidate.unpack(packed));
+
+		assertThrows(IllegalArgumentException.class, () -> IceServer.parseUri("stun:2001:db8::1", null, null));
+		assertThrows(IllegalArgumentException.class,
+				() -> IceServer.parseUri("turn:2001:db8::1?transport=udp", "u", "p"));
+	}
 }

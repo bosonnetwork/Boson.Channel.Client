@@ -36,10 +36,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
+import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.json.JsonArray;
@@ -67,6 +69,8 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 
 	private static final String CREDENTIALS_PATH = "/v1/credentials";
 	private static final long REQUEST_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
+	private static final int MAX_RESPONSE_BYTES = 64 * 1024;
+	private static final int MAX_ERROR_SNIPPET_CHARS = 256;
 
 	private final Vertx vertx;
 	private final HttpClient httpClient;
@@ -94,6 +98,9 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 
 		boolean ssl = "https".equals(protocol);
 		this.host = url.getHost();
+		if (this.host == null || this.host.isEmpty()) {
+			throw new IllegalArgumentException("TURN service URL must specify a non-empty host: " + builder.turnServiceUrl);
+		}
 		this.port = url.getPort() > 0 ? url.getPort() : url.getDefaultPort();
 		this.basePath = url.getPath().replaceAll("/+$", "");
 		this.serverOverride = builder.resolveToAddress != null
@@ -180,7 +187,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 		Future<List<IceServer>> fut = ContextualFuture.callOnVertxThread(vertx, () ->
 				httpClient.request(request)
 						.compose(req -> req.send())
-						.compose(res -> res.body().compose(body -> parseResponse(res.statusCode(), body))))
+						.compose(TurnCredentialFetcher::readAndParseResponse))
 				.recover(err -> {
 					if (err instanceof ChannelException) {
 						return Future.failedFuture(err);
@@ -192,9 +199,51 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 		return ContextualFuture.of(fut);
 	}
 
+	private static Future<List<IceServer>> readAndParseResponse(HttpClientResponse res) {
+		String contentLengthHeader = res.getHeader("Content-Length");
+		if (contentLengthHeader != null) {
+			try {
+				if (Long.parseLong(contentLengthHeader.trim()) > MAX_RESPONSE_BYTES) {
+					res.exceptionHandler(ignored -> {});
+					res.request().reset();
+					return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+							"TURN credential response exceeded maximum size (" + MAX_RESPONSE_BYTES + " bytes)"));
+				}
+			} catch (NumberFormatException ignored) {
+				// Fall through to streaming byte count enforcement.
+			}
+		}
+
+		Promise<Buffer> bodyPromise = Promise.promise();
+		Buffer acc = Buffer.buffer();
+		res.handler(chunk -> {
+			if (bodyPromise.future().isComplete()) {
+				return;
+			}
+			if (acc.length() + chunk.length() > MAX_RESPONSE_BYTES) {
+				res.request().reset();
+				bodyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+						"TURN credential response exceeded maximum size (" + MAX_RESPONSE_BYTES + " bytes)"));
+				return;
+			}
+			acc.appendBuffer(chunk);
+		});
+		res.exceptionHandler(bodyPromise::tryFail);
+		res.endHandler(v -> bodyPromise.tryComplete(acc));
+		res.resume();
+		return bodyPromise.future().compose(body -> parseResponse(res.statusCode(), body));
+	}
+
 	private static Future<List<IceServer>> parseResponse(int statusCode, Buffer body) {
+		if (body.length() > MAX_RESPONSE_BYTES) {
+			return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+					"TURN credential response exceeded maximum size (" + MAX_RESPONSE_BYTES + " bytes)"));
+		}
 		if (statusCode < 200 || statusCode >= 300) {
 			String text = body.toString(StandardCharsets.UTF_8);
+			if (text.length() > MAX_ERROR_SNIPPET_CHARS) {
+				text = text.substring(0, MAX_ERROR_SNIPPET_CHARS) + "...";
+			}
 			return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"TURN credential endpoint returned HTTP " + statusCode
 							+ (text.isEmpty() ? "" : ": " + text)));

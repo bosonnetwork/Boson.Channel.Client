@@ -188,7 +188,11 @@ public final class IceServer {
 				port = parsePort(after.substring(1), uri);
 			}
 		} else {
+			int firstColon = hostPort.indexOf(':');
 			int lastColon = hostPort.lastIndexOf(':');
+			if (firstColon != lastColon) {
+				throw new IllegalArgumentException("IPv6 host must be enclosed in brackets in URI: " + uri);
+			}
 			if (lastColon >= 0) {
 				host = hostPort.substring(0, lastColon);
 				port = parsePort(hostPort.substring(lastColon + 1), uri);

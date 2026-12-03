@@ -67,15 +67,33 @@ import io.bosonnetwork.ice.TransportType;
 
 class PeerChannelIntegrationTest {
 	private Vertx vertx;
+	private final java.util.List<InMemorySignalingBus> buses = new java.util.ArrayList<>();
 
 	@BeforeEach
 	void setUp() {
 		vertx = Vertx.vertx();
+		buses.clear();
 	}
 
 	@AfterEach
 	void tearDown() throws Exception {
+		for (InMemorySignalingBus bus : buses) {
+			bus.close();
+		}
+		buses.clear();
 		vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+	}
+
+	private InMemorySignalingBus newBus() {
+		InMemorySignalingBus bus = new InMemorySignalingBus();
+		buses.add(bus);
+		return bus;
+	}
+
+	private InMemorySignalingBus newBus(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
+		InMemorySignalingBus bus = new InMemorySignalingBus(interceptor);
+		buses.add(bus);
+		return bus;
 	}
 
 	private static InetAddress localNonLoopbackIpv4() {
@@ -116,7 +134,7 @@ class PeerChannelIntegrationTest {
 	void connectAndExchangeBidirectionalAndUnidirectionalStreams() throws Exception {
 		Id aliceId = Id.random();
 		Id bobId = Id.random();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
 
 		CompletableFuture<PeerChannel> bobChannelFuture = new CompletableFuture<>();
 		CompletableFuture<byte[]> bobBidiReceived = new CompletableFuture<>();
@@ -201,7 +219,7 @@ class PeerChannelIntegrationTest {
 	void largeStreamTransferExercisesFlowControlBackpressure() throws Exception {
 		Id aliceId = Id.random();
 		Id bobId = Id.random();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
 
 		PeerChannelConfig tightWindowConfig = PeerChannelConfig.builder()
 				.connectTimeout(Duration.ofSeconds(15))
@@ -264,7 +282,7 @@ class PeerChannelIntegrationTest {
 	void exchangeDatagramsAndRejectOversized() throws Exception {
 		Id aliceId = Id.random();
 		Id bobId = Id.random();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
 
 		CompletableFuture<byte[]> bobGotDgram = new CompletableFuture<>();
 		CompletableFuture<byte[]> aliceGotDgram = new CompletableFuture<>();
@@ -328,7 +346,7 @@ class PeerChannelIntegrationTest {
 				.build();
 
 		// Positive case: both sides sign ephemeral TLS certs with their Ed25519 identity keys.
-		InMemorySignalingBus busOk = new InMemorySignalingBus();
+		InMemorySignalingBus busOk = newBus();
 		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, busOk.endpoint(aliceId))
 				.identityPrivateKey(aliceKey.privateKey())
 				.config(strictConfig)
@@ -346,7 +364,7 @@ class PeerChannelIntegrationTest {
 		}
 
 		// Negative case: Bob presents a certificate bound to impostorKey instead of bobId.
-		InMemorySignalingBus busBad = new InMemorySignalingBus();
+		InMemorySignalingBus busBad = newBus();
 		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, busBad.endpoint(aliceId))
 				.identityPrivateKey(aliceKey.privateKey())
 				.config(strictConfig)
@@ -373,7 +391,7 @@ class PeerChannelIntegrationTest {
 		Id bobId = Id.random();
 
 		// Tamper with ANSWER's certificate fingerprint in flight to simulate MITM / wrong cert.
-		InMemorySignalingBus bus = new InMemorySignalingBus((from, msg) -> {
+		InMemorySignalingBus bus = newBus((from, msg) -> {
 			if (msg.getType() == SignalType.ANSWER && msg.getCertFingerprint() != null) {
 				byte[] tampered = msg.getCertFingerprint();
 				tampered[0] ^= 0x5A;
@@ -415,7 +433,7 @@ class PeerChannelIntegrationTest {
 		// Hold both initial OFFERs briefly until both sides have sent them, guaranteeing true glare.
 		CountDownLatch bothOffersSent = new CountDownLatch(2);
 		AtomicInteger offerCount = new AtomicInteger();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
 		bus.setInterceptor((from, msg) -> {
 			if (msg.getType() == SignalType.OFFER && offerCount.incrementAndGet() <= 2) {
 				bothOffersSent.countDown();
@@ -470,7 +488,7 @@ class PeerChannelIntegrationTest {
 	void relayOnlyTurnUdpPathAndGracefulDeleteOnClose() throws Exception {
 		Id aliceId = Id.random();
 		Id bobId = Id.random();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
 
 		InetAddress localIp = localNonLoopbackIpv4();
 		try (LocalTurnUdpServer turn = LocalTurnUdpServer.start(vertx, localIp, "boson-realm", "turnuser", "turnpass")) {
@@ -521,6 +539,266 @@ class PeerChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void reentrantWriteCallbacksStreamEvictionAndQueuedFinRejection() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		PeerChannelConfig tightConfig = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(64 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(16 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		CompletableFuture<PeerChannel> bobChannelFuture = new CompletableFuture<>();
+		AtomicInteger bobStreamsCompleted = new AtomicInteger();
+
+		PeerChannelListener bobListener = new PeerChannelListener() {
+			@Override
+			public void onStateChanged(PeerChannel channel, ChannelState state) {
+				if (state == ChannelState.CONNECTED) {
+					bobChannelFuture.complete(channel);
+				}
+			}
+
+			@Override
+			public void onStream(PeerChannel channel, PeerStream stream) {
+				readAllStream(stream).thenRun(bobStreamsCompleted::incrementAndGet);
+			}
+		};
+
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(tightConfig)
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(tightConfig)
+				.incomingHandler((from, offer) -> bobListener)
+				.build()) {
+
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			PeerChannel bobCh = bobChannelFuture.get(15, TimeUnit.SECONDS);
+
+			// 1. Write exceeding stream window with fin=true queues pendingWrite; subsequent write MUST be rejected immediately.
+			PeerStream s1 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] big = new byte[48 * 1024];
+			CompletableFuture<Void> w1 = s1.write(big, true);
+			CompletionException afterFinEx = assertThrows(CompletionException.class,
+					() -> s1.write(new byte[]{1}, false).join());
+			assertTrue(afterFinEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) afterFinEx.getCause()).getCode());
+
+			// 2. Re-entrant openStream() inside w1 completion callback (runs inline inside flushAllPendingWrites!)
+			//    must NOT throw ConcurrentModificationException.
+			CompletableFuture<PeerStream> reentrantStreamFut = w1.thenCompose(v -> aliceCh.openUnidirectionalStream());
+			PeerStream s2 = reentrantStreamFut.get(10, TimeUnit.SECONDS);
+
+			// 3. Re-entrant close() inside s2 write completion callback must also succeed cleanly.
+			CompletableFuture<Void> reentrantClose = s2.write(new byte[32 * 1024], true)
+					.thenCompose(v -> {
+						assertEquals(0, aliceCh.trackedStreamCount().join(),
+								"Completed unidirectional streams must be evicted from streams map");
+						return aliceCh.close(0L, "reentrant-close");
+					});
+			reentrantClose.get(10, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CLOSED, aliceCh.getState());
+			bobCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void streamResetPropagatesErrorCode() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		CompletableFuture<Throwable> bobReadErr = new CompletableFuture<>();
+		PeerChannelListener bobListener = new PeerChannelListener() {
+			@Override
+			public void onStream(PeerChannel channel, PeerStream stream) {
+				stream.read().whenComplete((bytes, err) -> {
+					if (err != null) {
+						bobReadErr.complete(err);
+					} else {
+						stream.read().whenComplete((b2, e2) -> bobReadErr.complete(e2));
+					}
+				});
+			}
+		};
+
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> bobListener)
+				.build()) {
+
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			PeerStream stream = aliceCh.openStream().get(5, TimeUnit.SECONDS);
+			stream.write("hello".getBytes(StandardCharsets.UTF_8), false).get(5, TimeUnit.SECONDS);
+			stream.reset(0x42L).get(5, TimeUnit.SECONDS);
+
+			Throwable remoteErr = bobReadErr.get(10, TimeUnit.SECONDS);
+			assertNotNull(remoteErr);
+			Throwable cause = remoteErr instanceof CompletionException ? remoteErr.getCause() : remoteErr;
+			assertTrue(cause instanceof ChannelException, "Expected ChannelException, got " + cause);
+			ChannelException ce = (ChannelException) cause;
+			assertEquals(ChannelException.ErrorCode.STREAM_RESET, ce.getCode());
+			assertEquals(0x42L, ce.getApplicationErrorCode());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void alpnMismatchRejectedInsteadOfOverwritingLocalAlpn() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		PeerChannelConfig aliceCfg = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(10))
+				.alpn("boson-rpc/1")
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+		PeerChannelConfig bobCfg = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(10))
+				.alpn("boson-media/1")
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		CompletableFuture<Throwable> bobCloseCause = new CompletableFuture<>();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(aliceCfg)
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(bobCfg)
+				.incomingHandler((from, offer) -> new PeerChannelListener() {
+					@Override
+					public void onClosed(PeerChannel channel, Throwable cause) {
+						bobCloseCause.complete(cause);
+					}
+				})
+				.build()) {
+
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> aliceMgr.openChannel(bobId, new PeerChannelListener() {}).join());
+			assertTrue(ex.getCause() instanceof ChannelException);
+			Throwable bobErr = bobCloseCause.get(10, TimeUnit.SECONDS);
+			assertTrue(bobErr instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, ((ChannelException) bobErr).getCode());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void nonZeroPeerAppCloseCodePreservedInOnClosedCause() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+		InMemorySignalingBus bus = newBus();
+
+		CompletableFuture<Throwable> bobClosedCause = new CompletableFuture<>();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, bus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> new PeerChannelListener() {
+					@Override
+					public void onClosed(PeerChannel channel, Throwable cause) {
+						bobClosedCause.complete(cause);
+					}
+				})
+				.build()) {
+
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			aliceCh.close(0x2005L, "policy violation").get(5, TimeUnit.SECONDS);
+
+			Throwable err = bobClosedCause.get(10, TimeUnit.SECONDS);
+			assertTrue(err instanceof ChannelException, "Non-zero peer close must pass ChannelException cause");
+			ChannelException ce = (ChannelException) err;
+			assertEquals(ChannelException.ErrorCode.CLOSED, ce.getCode());
+			assertEquals(0x2005L, ce.getApplicationErrorCode());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void incomingRejectionConnectTimeoutAndNonTrickleIce() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+
+		// 1. Incoming offer rejected (incomingHandler returns null -> remote receives signaling CLOSE).
+		InMemorySignalingBus rejectBus = newBus();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, rejectBus.endpoint(aliceId))
+				.config(loopbackConfig())
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, rejectBus.endpoint(bobId))
+				.config(loopbackConfig())
+				.incomingHandler((from, offer) -> null)
+				.build()) {
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> aliceMgr.openChannel(bobId, new PeerChannelListener() {}).join());
+			assertTrue(ex.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) ex.getCause()).getCode());
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 2. Connect timeout when peer never answers.
+		InMemorySignalingBus silentBus = newBus((from, msg) -> null);
+		PeerChannelConfig shortTimeout = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofMillis(400))
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, silentBus.endpoint(aliceId))
+				.config(shortTimeout)
+				.build()) {
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> aliceMgr.openChannel(bobId, new PeerChannelListener() {}).join());
+			assertTrue(ex.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TIMEOUT, ((ChannelException) ex.getCause()).getCode());
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 3. Non-trickle ICE (trickleIce = false) connects and exchanges data cleanly.
+		InMemorySignalingBus nonTrickleBus = newBus();
+		PeerChannelConfig nonTrickleCfg = PeerChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.trickleIce(false)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+		CompletableFuture<byte[]> bobGot = new CompletableFuture<>();
+		try (PeerChannelManager aliceMgr = PeerChannelManager.builder(vertx, aliceId, nonTrickleBus.endpoint(aliceId))
+				.config(nonTrickleCfg)
+				.build();
+			 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, nonTrickleBus.endpoint(bobId))
+				.config(nonTrickleCfg)
+				.incomingHandler((from, offer) -> new PeerChannelListener() {
+					@Override
+					public void onStream(PeerChannel channel, PeerStream stream) {
+						readAllStream(stream).thenAccept(bobGot::complete);
+					}
+				})
+				.build()) {
+			PeerChannel aliceCh = aliceMgr.openChannel(bobId, new PeerChannelListener() {}).get(15, TimeUnit.SECONDS);
+			PeerStream s = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] payload = "non-trickle-ok".getBytes(StandardCharsets.UTF_8);
+			s.write(payload, true).get(5, TimeUnit.SECONDS);
+			assertArrayEquals(payload, bobGot.get(10, TimeUnit.SECONDS));
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static CompletableFuture<byte[]> readAllStream(PeerStream stream) {
@@ -550,7 +828,7 @@ class PeerChannelIntegrationTest {
 	 * In-memory signaling bus that serializes every message through {@link SignalCodec} on the wire
 	 * and delivers asynchronously to simulate real network signaling.
 	 */
-	private static final class InMemorySignalingBus {
+	private static final class InMemorySignalingBus implements AutoCloseable {
 		private final Map<Id, BiConsumer<Id, SignalMessage>> endpoints = new ConcurrentHashMap<>();
 		private final Map<Id, java.util.concurrent.ExecutorService> queues = new ConcurrentHashMap<>();
 		private volatile BiFunction<Id, SignalMessage, SignalMessage> interceptor;
@@ -565,6 +843,15 @@ class PeerChannelIntegrationTest {
 
 		void setInterceptor(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
 			this.interceptor = interceptor;
+		}
+
+		@Override
+		public void close() {
+			for (java.util.concurrent.ExecutorService q : queues.values()) {
+				q.shutdownNow();
+			}
+			queues.clear();
+			endpoints.clear();
 		}
 
 		SignalingChannel endpoint(Id localId) {

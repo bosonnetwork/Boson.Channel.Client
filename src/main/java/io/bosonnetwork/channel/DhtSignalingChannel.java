@@ -50,6 +50,7 @@ import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Hash;
 import io.bosonnetwork.crypto.Signature;
+import io.bosonnetwork.ice.CandidateType;
 
 /**
  * Reference {@link SignalingChannel} backed by Boson DHT encrypted mutable values and
@@ -78,6 +79,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	private final List<BiConsumer<Id, SignalMessage>> listeners = new CopyOnWriteArrayList<>();
 	private final Map<Id, OutboundSlot> outboundSlots = new ConcurrentHashMap<>();
 	private final Map<Id, Subscription> subscriptions = new ConcurrentHashMap<>();
+	private final Map<Id, CompletableFuture<Void>> pendingSubscriptions = new ConcurrentHashMap<>();
+	private final Map<Id, Integer> highestInboundSeq = new ConcurrentHashMap<>();
 	private volatile boolean closed;
 
 	/**
@@ -147,21 +150,51 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		if (subscriptions.containsKey(remotePeerId)) {
 			return CompletableFuture.completedFuture(null);
 		}
+		CompletableFuture<Void> created = new CompletableFuture<>();
+		CompletableFuture<Void> inFlight = pendingSubscriptions.putIfAbsent(remotePeerId, created);
+		if (inFlight != null) {
+			return inFlight;
+		}
+		if (subscriptions.containsKey(remotePeerId)) {
+			pendingSubscriptions.remove(remotePeerId, created);
+			created.complete(null);
+			return created;
+		}
+
 		Signature.KeyPair inboundSlot = deriveSlotKeyPair(
 				localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
 		Id slotId = Id.of(inboundSlot.publicKey().bytes());
 
-		return node.subscribeValue(slotId, value -> onInboundValue(remotePeerId, value))
-				.thenAccept(sub -> {
+		node.subscribeValue(slotId, value -> onInboundValue(remotePeerId, value))
+				.whenComplete((sub, err) -> {
+					if (err != null) {
+						pendingSubscriptions.remove(remotePeerId, created);
+						created.completeExceptionally(err);
+						return;
+					}
 					if (closed) {
 						sub.cancel();
+						pendingSubscriptions.remove(remotePeerId, created);
+						created.completeExceptionally(new ChannelException(
+								ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 						return;
 					}
 					Subscription existing = subscriptions.putIfAbsent(remotePeerId, sub);
 					if (existing != null) {
 						sub.cancel();
+					} else if (closed) {
+						if (subscriptions.remove(remotePeerId, sub)) {
+							sub.cancel();
+						}
+						pendingSubscriptions.remove(remotePeerId, created);
+						created.completeExceptionally(new ChannelException(
+								ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+						return;
 					}
+					pendingSubscriptions.remove(remotePeerId, created);
+					created.complete(null);
 				});
+		return created;
 	}
 
 	/**
@@ -174,6 +207,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		if (sub != null) {
 			sub.cancel();
 		}
+		highestInboundSeq.remove(remotePeerId);
 	}
 
 	@Override
@@ -185,31 +219,73 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
 
-		// Ensure we are subscribed to the remote peer's return slot when sending an offer/answer.
-		if (!subscriptions.containsKey(remotePeerId)) {
-			subscribePeer(remotePeerId).exceptionally(err -> {
-				log.debug("Background peer subscription for {} failed: {}", remotePeerId, err.getMessage());
+		OutboundSlot slot = outboundSlots.computeIfAbsent(remotePeerId, id -> {
+			CryptoIdentity slotIdentity = new CryptoIdentity(
+					deriveSlotKeyPair(localIdentity, id, localIdentity.getId(), id));
+			OutboundSlot created = new OutboundSlot(slotIdentity);
+			created.sendChain = seedSlotSequence(created);
+			return created;
+		});
+
+		synchronized (slot) {
+			CompletableFuture<Void> prev = slot.sendChain;
+			CompletableFuture<Void> next = prev.handle((ignored, err) -> (Void) null)
+					.thenCompose(ignored -> {
+						if (closed) {
+							return CompletableFuture.failedFuture(new ChannelException(
+									ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+						}
+						CompletableFuture<Void> subReady = (message.getType() == SignalType.CLOSE)
+								? CompletableFuture.completedFuture(null)
+								: subscribePeer(remotePeerId);
+						return subReady.thenCompose(v -> {
+							if (closed) {
+								return CompletableFuture.failedFuture(new ChannelException(
+										ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+							}
+							Value value;
+							synchronized (slot) {
+								SignalMessage snapshot = slot.mergeForSnapshot(message);
+								byte[] encoded = encodeFittingBudget(snapshot);
+								int seq = slot.nextSequence++;
+								value = Value.encryptedBuilder()
+										.identity(slot.identity)
+										.recipient(remotePeerId)
+										.sequenceNumber(seq)
+										.data(encoded)
+										.build();
+							}
+							return node.storeValue(value).thenApply(ignored2 -> null);
+						});
+					});
+			slot.sendChain = next;
+			return next;
+		}
+	}
+
+	private CompletableFuture<Void> seedSlotSequence(OutboundSlot slot) {
+		try {
+			return node.findValue(slot.identity.getId()).handle((opt, err) -> {
+				if (err != null) {
+					log.debug("Initial DHT sequence lookup for slot {} failed (starting at 0): {}",
+							slot.identity.getId(), err.getMessage());
+					return null;
+				}
+				if (opt != null && opt.isPresent()) {
+					int existingSeq = opt.get().getSequenceNumber();
+					synchronized (slot) {
+						if (existingSeq >= slot.nextSequence) {
+							slot.nextSequence = existingSeq + 1;
+						}
+					}
+				}
 				return null;
 			});
+		} catch (RuntimeException e) {
+			log.debug("Initial DHT sequence lookup threw for slot {} (starting at 0): {}",
+					slot.identity.getId(), e.getMessage());
+			return CompletableFuture.completedFuture(null);
 		}
-
-		OutboundSlot slot = outboundSlots.computeIfAbsent(remotePeerId, id -> new OutboundSlot(
-				new CryptoIdentity(deriveSlotKeyPair(localIdentity, id, localIdentity.getId(), id))));
-
-		Value value;
-		synchronized (slot) {
-			SignalMessage snapshot = slot.mergeForSnapshot(message);
-			byte[] encoded = encodeFittingBudget(snapshot);
-			int seq = slot.nextSequence++;
-			value = Value.encryptedBuilder()
-					.identity(slot.identity)
-					.recipient(remotePeerId)
-					.sequenceNumber(seq)
-					.data(encoded)
-					.build();
-		}
-
-		return node.storeValue(value).thenApply(ignored -> null);
 	}
 
 	@Override
@@ -226,6 +302,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			sub.cancel();
 		}
 		subscriptions.clear();
+		pendingSubscriptions.clear();
+		highestInboundSeq.clear();
 		outboundSlots.clear();
 		listeners.clear();
 	}
@@ -234,18 +312,35 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		if (closed || !value.isEncrypted()) {
 			return;
 		}
+		SignalMessage message;
 		try {
 			byte[] plain = value.decryptData(localIdentity);
-			SignalMessage message = SignalCodec.decode(plain);
-			for (BiConsumer<Id, SignalMessage> listener : listeners) {
-				try {
-					listener.accept(remotePeerId, message);
-				} catch (RuntimeException e) {
-					log.warn("Signaling listener threw exception for peer {}", remotePeerId, e);
-				}
-			}
+			message = SignalCodec.decode(plain);
 		} catch (Exception e) {
 			log.debug("Ignoring unreadable DHT signaling value from {}: {}", remotePeerId, e.getMessage());
+			return;
+		}
+
+		int seq = value.getSequenceNumber();
+		boolean[] accepted = {false};
+		highestInboundSeq.compute(remotePeerId, (id, prev) -> {
+			if (prev != null && seq <= prev) {
+				return prev;
+			}
+			accepted[0] = true;
+			return seq;
+		});
+		if (!accepted[0]) {
+			log.debug("Ignoring stale or duplicate DHT signaling value from {} (seq={})", remotePeerId, seq);
+			return;
+		}
+
+		for (BiConsumer<Id, SignalMessage> listener : listeners) {
+			try {
+				listener.accept(remotePeerId, message);
+			} catch (RuntimeException e) {
+				log.warn("Signaling listener threw exception for peer {}", remotePeerId, e);
+			}
 		}
 	}
 
@@ -254,11 +349,27 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		if (encoded.length <= MAX_PLAINTEXT_BYTES) {
 			return encoded;
 		}
-		// Trim lowest-priority candidates until the cumulative snapshot fits the DHT ceiling.
+		// Trim lowest-priority candidates until the cumulative snapshot fits the DHT ceiling,
+		// preserving at least one RELAYED and one SERVER_REFLEXIVE fallback whenever possible.
 		List<SignalCandidate> trimmed = new ArrayList<>(message.getCandidates());
 		trimmed.sort((a, b) -> Long.compare(b.getPriority(), a.getPriority()));
+		SignalCandidate protectedRelayed = firstOfType(trimmed, CandidateType.RELAYED);
+		SignalCandidate protectedSrflx = firstOfType(trimmed, CandidateType.SERVER_REFLEXIVE);
+
 		while (!trimmed.isEmpty()) {
-			trimmed.remove(trimmed.size() - 1);
+			int dropIdx = findLowestPriorityDroppableIndex(trimmed, protectedRelayed, protectedSrflx);
+			if (dropIdx < 0) {
+				if (protectedSrflx != null) {
+					protectedSrflx = null;
+					continue;
+				}
+				if (protectedRelayed != null) {
+					protectedRelayed = null;
+					continue;
+				}
+				dropIdx = trimmed.size() - 1;
+			}
+			trimmed.remove(dropIdx);
 			SignalMessage.Builder b = SignalMessage.builder(message.getType(), message.getSessionId())
 					.version(message.getVersion())
 					.candidates(trimmed)
@@ -281,9 +392,31 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 				"Signaling message exceeds DHT encrypted plaintext ceiling (" + MAX_PLAINTEXT_BYTES + " bytes)");
 	}
 
+	private static @Nullable SignalCandidate firstOfType(List<SignalCandidate> sorted, CandidateType type) {
+		for (SignalCandidate c : sorted) {
+			if (c.getType() == type) {
+				return c;
+			}
+		}
+		return null;
+	}
+
+	private static int findLowestPriorityDroppableIndex(List<SignalCandidate> sorted,
+			@Nullable SignalCandidate protectedRelayed, @Nullable SignalCandidate protectedSrflx) {
+		for (int i = sorted.size() - 1; i >= 0; i--) {
+			SignalCandidate c = sorted.get(i);
+			if (c == protectedRelayed || c == protectedSrflx) {
+				continue;
+			}
+			return i;
+		}
+		return -1;
+	}
+
 	private static final class OutboundSlot {
 		final Identity identity;
 		int nextSequence;
+		CompletableFuture<Void> sendChain = CompletableFuture.completedFuture(null);
 		byte @Nullable [] activeSessionId;
 		@Nullable SignalMessage baseSessionMessage;
 		final Set<SignalCandidate> accumulatedCandidates = new LinkedHashSet<>();

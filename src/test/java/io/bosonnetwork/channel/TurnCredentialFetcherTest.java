@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -35,13 +36,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.net.PemKeyCertOptions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import io.bosonnetwork.Id;
+import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.ice.TransportType;
 
 class TurnCredentialFetcherTest {
@@ -140,5 +146,96 @@ class TurnCredentialFetcherTest {
 				() -> fetcher.getIceServers().join());
 		assertTrue(closedEx.getCause() instanceof ChannelException);
 		assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) closedEx.getCause()).getCode());
+	}
+
+	@Test
+	void validatesHostTruncatesErrorTextAndCapsResponseSize() throws Exception {
+		assertThrows(IllegalArgumentException.class, () -> TurnCredentialFetcher.builder(
+				vertx, "https:///turn", () -> CompletableFuture.completedFuture("tok")).build());
+
+		String longErr = "E".repeat(1000);
+		String hugeBody = "X".repeat(70 * 1024);
+		server = vertx.createHttpServer().requestHandler(req -> {
+			if (req.path().startsWith("/err")) {
+				req.response().setStatusCode(500).end(longErr);
+			} else if (req.path().startsWith("/chunked")) {
+				var resp = req.response().setStatusCode(200).setChunked(true);
+				resp.write("A".repeat(40 * 1024));
+				resp.end("B".repeat(40 * 1024));
+			} else {
+				req.response().setStatusCode(200).end(hugeBody);
+			}
+		}).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+		try (TurnCredentialFetcher errFetcher = TurnCredentialFetcher.builder(
+				vertx, "http://127.0.0.1:" + server.actualPort() + "/err",
+				() -> CompletableFuture.completedFuture("tok")).build();
+			 TurnCredentialFetcher hugeFetcher = TurnCredentialFetcher.builder(
+				vertx, "http://127.0.0.1:" + server.actualPort() + "/huge",
+				() -> CompletableFuture.completedFuture("tok")).build();
+			 TurnCredentialFetcher chunkedFetcher = TurnCredentialFetcher.builder(
+				vertx, "http://127.0.0.1:" + server.actualPort() + "/chunked",
+				() -> CompletableFuture.completedFuture("tok")).build()) {
+
+			CompletionException errEx = assertThrows(CompletionException.class, () -> errFetcher.getIceServers().join());
+			assertTrue(errEx.getCause() instanceof ChannelException);
+			assertTrue(errEx.getCause().getMessage().length() < 400,
+					"Error snippet must be truncated: " + errEx.getCause().getMessage().length());
+
+			CompletionException hugeEx = assertThrows(CompletionException.class, () -> hugeFetcher.getIceServers().join());
+			assertTrue(hugeEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TURN_ERROR, ((ChannelException) hugeEx.getCause()).getCode());
+
+			CompletionException chunkedEx = assertThrows(CompletionException.class, () -> chunkedFetcher.getIceServers().join());
+			assertTrue(chunkedEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TURN_ERROR, ((ChannelException) chunkedEx.getCause()).getCode());
+		}
+	}
+
+	@Test
+	void supportsHttpsWithHybridTrustManagerNodeIdAndResolveToAddress() throws Exception {
+		Signature.KeyPair nodeKey = Signature.KeyPair.random();
+		Id nodeId = Id.of(nodeKey.publicKey().bytes());
+		ChannelCertificate nodeCert = ChannelCertificate.generate(nodeKey.privateKey());
+
+		PemKeyCertOptions keyCert = new PemKeyCertOptions()
+				.setCertValue(Buffer.buffer(nodeCert.getCertPem()))
+				.setKeyValue(Buffer.buffer(nodeCert.getPrivateKeyPem()));
+
+		server = vertx.createHttpServer(new HttpServerOptions().setSsl(true).setKeyCertOptions(keyCert))
+				.requestHandler(req -> {
+					JsonObject body = new JsonObject()
+							.put("username", "u1")
+							.put("password", "p1")
+							.put("uris", new JsonArray().add("turn:relay.example.com:3478?transport=udp"));
+					req.response().putHeader("Content-Type", "application/json").end(body.encode());
+				})
+				.listen(0, "127.0.0.1")
+				.toCompletionStage()
+				.toCompletableFuture()
+				.get(5, TimeUnit.SECONDS);
+
+		// Connect via resolveToAddress to 127.0.0.1 while keeping synthetic hostname in the URL.
+		String url = "https://turn.boson.invalid:" + server.actualPort();
+		try (TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(
+				vertx, url, () -> CompletableFuture.completedFuture("tok-https"))
+				.nodeId(nodeId)
+				.resolveToAddress(new InetSocketAddress("127.0.0.1", server.actualPort()))
+				.build()) {
+			List<IceServer> servers = fetcher.getIceServers().get(5, TimeUnit.SECONDS);
+			assertEquals(1, servers.size());
+			assertEquals("relay.example.com", servers.get(0).getHost());
+		}
+
+		// Wrong nodeId must be rejected by HybridTrustManager.
+		try (TurnCredentialFetcher wrongFetcher = TurnCredentialFetcher.builder(
+				vertx, url, () -> CompletableFuture.completedFuture("tok-https"))
+				.nodeId(Id.random())
+				.resolveToAddress(new InetSocketAddress("127.0.0.1", server.actualPort()))
+				.build()) {
+			CompletionException ex = assertThrows(CompletionException.class, () -> wrongFetcher.getIceServers().join());
+			assertTrue(ex.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TURN_ERROR, ((ChannelException) ex.getCause()).getCode());
+		}
 	}
 }

@@ -55,6 +55,7 @@ public final class PeerStream {
 	final Deque<byte[]> bufferedReads = new ArrayDeque<>();
 	final Deque<CompletableFuture<byte @Nullable []>> pendingReaders = new ArrayDeque<>();
 	int bufferedReadBytes;
+	boolean localFinQueued;
 	boolean localFinSent;
 	boolean remoteFinReceived;
 	@Nullable Throwable readError;
@@ -218,6 +219,14 @@ public final class PeerStream {
 	void failAll(Throwable error) {
 		failRead(error);
 		failWrite(error);
+	}
+
+	boolean isFullyTerminated() {
+		boolean writeDone = !isWritable()
+				|| ((localFinSent || writeError != null) && pendingWrites.isEmpty());
+		boolean readDone = !isReadable()
+				|| ((remoteFinReceived || readError != null) && bufferedReads.isEmpty() && pendingReaders.isEmpty());
+		return writeDone && readDone;
 	}
 
 	@Override

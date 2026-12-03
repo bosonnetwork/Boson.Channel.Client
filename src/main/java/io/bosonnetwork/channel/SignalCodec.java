@@ -24,6 +24,7 @@ package io.bosonnetwork.channel;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -65,6 +66,7 @@ public final class SignalCodec {
 	private static final int KEY_REASON_CODE = 10;
 
 	private static final int MAX_CANDIDATES = 64;
+	private static final BigInteger MAX_UNSIGNED_LONG = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
 
 	private static final CBORFactory CBOR_FACTORY = new CBORFactory();
 
@@ -160,6 +162,10 @@ public final class SignalCodec {
 				}
 
 				if (message.getTieBreaker() != 0L) {
+					if (message.getTieBreaker() < 0L) {
+						throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+								"Outbound tieBreaker must be a non-negative 63-bit integer");
+					}
 					gen.writeFieldId(KEY_TIE_BREAKER);
 					gen.writeNumber(message.getTieBreaker());
 				}
@@ -273,7 +279,12 @@ public final class SignalCodec {
 					}
 					case KEY_TIE_BREAKER -> {
 						expectToken(val, JsonToken.VALUE_NUMBER_INT, "tieBreaker");
-						tieBreaker = parser.getLongValue();
+						BigInteger rawTie = parser.getBigIntegerValue();
+						if (rawTie.signum() < 0 || rawTie.compareTo(MAX_UNSIGNED_LONG) > 0) {
+							throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+									"tieBreaker must be an unsigned 64-bit integer");
+						}
+						tieBreaker = rawTie.longValue();
 					}
 					case KEY_REASON_CODE -> {
 						expectToken(val, JsonToken.VALUE_NUMBER_INT, "reasonCode");

@@ -1,0 +1,327 @@
+/*
+ * Copyright (c) 2026 bosonnetwork.io
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+package io.bosonnetwork.channel;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.Test;
+
+import io.bosonnetwork.Id;
+import io.bosonnetwork.Node;
+import io.bosonnetwork.Subscription;
+import io.bosonnetwork.SubscriptionListener;
+import io.bosonnetwork.Value;
+import io.bosonnetwork.crypto.CryptoIdentity;
+import io.bosonnetwork.ice.CandidateType;
+import io.bosonnetwork.ice.TransportType;
+
+class DhtSignalingChannelTest {
+	private static byte[] fillBytes(int len, int seed) {
+		byte[] out = new byte[len];
+		for (int i = 0; i < len; i++) {
+			out[i] = (byte) ((seed + i * 17) & 0xFF);
+		}
+		return out;
+	}
+
+	@Test
+	void seedsSequenceFromExistingDhtValueAfterRestartAndMergesSnapshots() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		// Pre-populate Alice -> Bob slot with sequence number 7 as if from a previous process run.
+		var aliceToBobSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
+		byte[] prevSession = fillBytes(16, 1);
+		SignalMessage prevClose = SignalMessage.builder(SignalType.CLOSE, prevSession).reasonCode(0).build();
+		Value prior = Value.encryptedBuilder()
+				.identity(aliceToBobSlot)
+				.recipient(bob.getId())
+				.sequenceNumber(7)
+				.data(SignalCodec.encode(prevClose))
+				.build();
+		dht.stored.put(prior.getId(), prior);
+
+		byte[] sessionId = fillBytes(16, 2);
+		byte[] fp = fillBytes(32, 3);
+		SignalCandidate hostCand = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2130706431L,
+				new InetSocketAddress(InetAddress.getByName("192.0.2.10"), 5000));
+		SignalCandidate srflxCand = new SignalCandidate(1, CandidateType.SERVER_REFLEXIVE, TransportType.UDP,
+				1694498815L, new InetSocketAddress(InetAddress.getByName("203.0.113.10"), 6000));
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
+					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+					.certFingerprint(fp)
+					.addCandidate(hostCand)
+					.tieBreaker(12345L)
+					.build();
+			ch.send(bob.getId(), offer).get(5, TimeUnit.SECONDS);
+
+			Value storedOffer = dht.stored.get(aliceToBobSlot.getId());
+			assertNotNull(storedOffer);
+			assertEquals(8, storedOffer.getSequenceNumber(), "Must resume strictly above prior DHT sequence 7");
+			SignalMessage decodedOffer = SignalCodec.decode(storedOffer.decryptData(bob));
+			assertEquals(SignalType.OFFER, decodedOffer.getType());
+			assertEquals(1, decodedOffer.getCandidates().size());
+
+			// Send trickled CANDIDATES; snapshot must coalesce OFFER credentials + both candidates at seq 9.
+			SignalMessage trickle = SignalMessage.builder(SignalType.CANDIDATES, sessionId)
+					.addCandidate(srflxCand)
+					.endOfCandidates(true)
+					.build();
+			ch.send(bob.getId(), trickle).get(5, TimeUnit.SECONDS);
+
+			Value storedMerged = dht.stored.get(aliceToBobSlot.getId());
+			assertEquals(9, storedMerged.getSequenceNumber());
+			SignalMessage decodedMerged = SignalCodec.decode(storedMerged.decryptData(bob));
+			assertEquals(SignalType.OFFER, decodedMerged.getType());
+			assertEquals("ufragA", decodedMerged.getIceUfrag());
+			assertArrayEquals(fp, decodedMerged.getCertFingerprint());
+			assertEquals(2, decodedMerged.getCandidates().size());
+			assertTrue(decodedMerged.isEndOfCandidates());
+
+			// CLOSE clears snapshot state at seq 10.
+			SignalMessage close = SignalMessage.builder(SignalType.CLOSE, sessionId).reasonCode(7).build();
+			ch.send(bob.getId(), close).get(5, TimeUnit.SECONDS);
+			Value storedClose = dht.stored.get(aliceToBobSlot.getId());
+			assertEquals(10, storedClose.getSequenceNumber());
+			SignalMessage decodedClose = SignalCodec.decode(storedClose.decryptData(bob));
+			assertEquals(SignalType.CLOSE, decodedClose.getType());
+			assertEquals(7, decodedClose.getReasonCode());
+		}
+	}
+
+	@Test
+	void chainsSubscribeBeforeStoringOfferAndDeduplicatesConcurrentSubscribes() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+		CompletableFuture<Void> releaseSubscribe = new CompletableFuture<>();
+		dht.subscribeGate = releaseSubscribe;
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			// Two concurrent subscribePeer calls must coalesce into one node.subscribeValue call.
+			CompletableFuture<Void> sub1 = ch.subscribePeer(bob.getId());
+			CompletableFuture<Void> sub2 = ch.subscribePeer(bob.getId());
+			assertEquals(1, dht.subscribeCalls.get());
+
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 4))
+					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+					.certFingerprint(fillBytes(32, 5))
+					.tieBreaker(99L)
+					.build();
+			CompletableFuture<Void> sendFut = ch.send(bob.getId(), offer);
+
+			// Offer MUST NOT be stored until subscribePeer completes.
+			assertEquals(0, dht.storeCalls.get(), "OFFER must wait for return-slot subscription before storeValue");
+			assertFalse(sendFut.isDone());
+
+			releaseSubscribe.complete(null);
+			sub1.get(5, TimeUnit.SECONDS);
+			sub2.get(5, TimeUnit.SECONDS);
+			sendFut.get(5, TimeUnit.SECONDS);
+
+			assertEquals(1, dht.subscribeCalls.get());
+			assertEquals(1, dht.storeCalls.get());
+		}
+	}
+
+	@Test
+	void filtersStaleAndDuplicateInboundSnapshotsAndCancelsOnClose() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+
+		List<SignalMessage> received = new CopyOnWriteArrayList<>();
+		DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice);
+		AutoCloseable reg = ch.onMessage((from, msg) -> {
+			assertEquals(bob.getId(), from);
+			received.add(msg);
+		});
+		ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+
+		SignalMessage m5 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 10)).reasonCode(5).build();
+		SignalMessage m3 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 11)).reasonCode(3).build();
+		SignalMessage m6 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 12)).reasonCode(6).build();
+
+		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5));
+		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5)); // duplicate
+		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 3, m3)); // stale
+		dht.deliver(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, m6)); // newer
+
+		assertEquals(2, received.size());
+		assertEquals(5, received.get(0).getReasonCode());
+		assertEquals(6, received.get(1).getReasonCode());
+
+		reg.close();
+		ch.close();
+		assertTrue(dht.lastCancelled.get(), "close() must cancel active DHT subscriptions");
+
+		CompletionException ex = assertThrows(CompletionException.class,
+				() -> ch.send(bob.getId(), m6).join());
+		assertTrue(ex.getCause() instanceof ChannelException);
+		assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) ex.getCause()).getCode());
+	}
+
+	@Test
+	void budgetTrimmingPreservesTurnRelayedAndSrflxCandidatesOverExcessHosts() throws Exception {
+		byte[] sessionId = fillBytes(16, 20);
+		byte[] fp = fillBytes(32, 21);
+
+		List<SignalCandidate> candidates = new ArrayList<>();
+		for (int i = 0; i < 45; i++) {
+			candidates.add(new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2100000000L - i,
+					new InetSocketAddress(InetAddress.getByName("2001:db8::" + (i + 1)), 10000 + i)));
+		}
+		SignalCandidate srflx = new SignalCandidate(1, CandidateType.SERVER_REFLEXIVE, TransportType.UDP,
+				1694498815L, new InetSocketAddress(InetAddress.getByName("203.0.113.50"), 40000));
+		SignalCandidate relayed = new SignalCandidate(1, CandidateType.RELAYED, TransportType.UDP,
+				16777215L, new InetSocketAddress(InetAddress.getByName("198.51.100.50"), 50000));
+		candidates.add(srflx);
+		candidates.add(relayed);
+
+		SignalMessage hugeOffer = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufrag1234", "password1234567890123456")
+				.certFingerprint(fp)
+				.candidates(candidates)
+				.endOfCandidates(true)
+				.build();
+
+		byte[] encoded = DhtSignalingChannel.encodeFittingBudget(hugeOffer);
+		SignalMessage decoded = SignalCodec.decode(encoded);
+		assertTrue(decoded.getCandidates().contains(relayed),
+				"Budget trimming must preserve RELAYED TURN fallback over excess HOST candidates");
+		assertTrue(decoded.getCandidates().contains(srflx),
+				"Budget trimming must preserve SERVER_REFLEXIVE fallback over excess HOST candidates");
+		assertTrue(decoded.getCandidates().size() < candidates.size());
+	}
+
+	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg) {
+		return Value.encryptedBuilder()
+				.identity(slotIdentity)
+				.recipient(recipient)
+				.sequenceNumber(seq)
+				.data(SignalCodec.encode(msg))
+				.build();
+	}
+
+	private static final class FakeDhtNode {
+		final Map<Id, Value> stored = new ConcurrentHashMap<>();
+		final Map<Id, SubscriptionListener<Value>> listeners = new ConcurrentHashMap<>();
+		final AtomicInteger subscribeCalls = new AtomicInteger();
+		final AtomicInteger storeCalls = new AtomicInteger();
+		final AtomicBoolean lastCancelled = new AtomicBoolean();
+		volatile CompletableFuture<Void> subscribeGate = CompletableFuture.completedFuture(null);
+
+		@SuppressWarnings("unchecked")
+		Node asNode() {
+			return (Node) Proxy.newProxyInstance(
+					Node.class.getClassLoader(),
+					new Class<?>[]{Node.class},
+					(proxy, method, args) -> {
+						switch (method.getName()) {
+							case "findValue": {
+								Id id = (Id) args[0];
+								return CompletableFuture.completedFuture(Optional.ofNullable(stored.get(id)));
+							}
+							case "storeValue": {
+								Value val = (Value) args[0];
+								storeCalls.incrementAndGet();
+								stored.put(val.getId(), val);
+								return CompletableFuture.completedFuture(null);
+							}
+							case "subscribeValue": {
+								Id id = (Id) args[0];
+								SubscriptionListener<Value> listener =
+										(SubscriptionListener<Value>) args[args.length - 1];
+								subscribeCalls.incrementAndGet();
+								return subscribeGate.thenApply(ignored -> {
+									listeners.put(id, listener);
+									Subscription sub = new Subscription() {
+										private volatile boolean cancelled;
+
+										@Override
+										public Id getTarget() {
+											return id;
+										}
+
+										@Override
+										public int getSubscribedNodes() {
+											return cancelled ? 0 : 1;
+										}
+
+										@Override
+										public boolean isCancelled() {
+											return cancelled;
+										}
+
+										@Override
+										public CompletableFuture<Void> cancel() {
+											cancelled = true;
+											lastCancelled.set(true);
+											listeners.remove(id, listener);
+											return CompletableFuture.completedFuture(null);
+										}
+									};
+									return sub;
+								});
+							}
+							default:
+								throw new UnsupportedOperationException("Unexpected Node method: " + method.getName());
+						}
+					});
+		}
+
+		void deliver(Id slotId, Value value) {
+			SubscriptionListener<Value> listener = listeners.get(slotId);
+			if (listener != null) {
+				listener.onUpdate(value);
+			}
+		}
+	}
+}

@@ -26,8 +26,6 @@
         <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
              (see the `nullaway` profile in boson-parent); this narrows the checked packages. -->
         <nullaway.annotatedPackages>io.bosonnetwork.channel</nullaway.annotatedPackages>
-        <boson-quiche.version>0.30.1.2-SNAPSHOT</boson-quiche.version>
-        <boson-ice.version>0.4.3.1-SNAPSHOT</boson-ice.version>
     </properties>
 
     <licenses>
@@ -112,14 +110,6 @@
             <artifactId>jackson-core</artifactId>
         </dependency>
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-annotations</artifactId>
-        </dependency>
-        <dependency>
             <groupId>com.fasterxml.jackson.dataformat</groupId>
             <artifactId>jackson-dataformat-cbor</artifactId>
         </dependency>
@@ -191,14 +181,12 @@
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-quiche-native</artifactId>
-                    <version>${boson-quiche.version}</version>
                     <classifier>macos-aarch64</classifier>
                     <scope>test</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-ice-native</artifactId>
-                    <version>${boson-ice.version}</version>
                     <classifier>macos-aarch64</classifier>
                     <scope>test</scope>
                 </dependency>
@@ -220,14 +208,12 @@
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-quiche-native</artifactId>
-                    <version>${boson-quiche.version}</version>
                     <classifier>linux-x86_64</classifier>
                     <scope>test</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-ice-native</artifactId>
-                    <version>${boson-ice.version}</version>
                     <classifier>linux-x86_64</classifier>
                     <scope>test</scope>
                 </dependency>
@@ -249,14 +235,12 @@
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-quiche-native</artifactId>
-                    <version>${boson-quiche.version}</version>
                     <classifier>linux-aarch64</classifier>
                     <scope>test</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.bosonnetwork</groupId>
                     <artifactId>boson-ice-native</artifactId>
-                    <version>${boson-ice.version}</version>
                     <classifier>linux-aarch64</classifier>
                     <scope>test</scope>
                 </dependency>

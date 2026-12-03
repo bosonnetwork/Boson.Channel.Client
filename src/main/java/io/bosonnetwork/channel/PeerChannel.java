@@ -190,10 +190,12 @@ public final class PeerChannel implements AutoCloseable {
 	private long nextLocalBidiStreamId;
 	private long nextLocalUniStreamId;
 	private final Map<Long, PeerStream> streams = new HashMap<>();
+	private final Set<Long> streamsWithPendingWrites = new LinkedHashSet<>();
 
 	private final Map<InetSocketAddress, DatagramSocket> udpSockets = new HashMap<>();
 	private final Map<SocketTuple, NetSocket> tcpSockets = new HashMap<>();
-	private final List<NetClient> netClients = new ArrayList<>();
+	private final Map<SocketTuple, NetClient> tcpClients = new HashMap<>();
+	private final Set<NetClient> pendingNetClients = new LinkedHashSet<>();
 
 	private long iceTimerId = -1L;
 	private long quicTimerId = -1L;
@@ -319,6 +321,12 @@ public final class PeerChannel implements AutoCloseable {
 
 	long getTieBreaker() {
 		return tieBreaker;
+	}
+
+	CompletableFuture<Integer> trackedStreamCount() {
+		CompletableFuture<Integer> fut = new CompletableFuture<>();
+		runOnChannelContext(() -> fut.complete(streams.size()));
+		return fut;
 	}
 
 	// ---- Public stream, datagram, and close operations ------------------------------------------
@@ -489,8 +497,11 @@ public final class PeerChannel implements AutoCloseable {
 						"Incoming OFFER missing ICE credentials or certificate fingerprint"));
 				return;
 			}
-			if (offer.getAlpn() != null) {
-				negotiatedAlpn = offer.getAlpn();
+			String remoteAlpn = offer.getAlpn();
+			if (remoteAlpn != null && !remoteAlpn.equals(config.getAlpn())) {
+				failChannel(new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+						"Incompatible remote ALPN '" + remoteAlpn + "' (expected '" + config.getAlpn() + "')"));
+				return;
 			}
 			remoteCertFingerprint = remoteFp;
 			pendingRemoteCandidates.addAll(offer.getCandidates());
@@ -499,7 +510,7 @@ public final class PeerChannel implements AutoCloseable {
 			}
 			// Build QUIC client Config immediately so it is ready as soon as ICE connects.
 			try {
-				quicConfig = buildQuicConfig(remoteFp, negotiatedAlpn);
+				quicConfig = buildQuicConfig(remoteFp, config.getAlpn());
 			} catch (RuntimeException e) {
 				failChannel(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 						"Failed to configure QUIC TLS context: " + e.getMessage(), e));
@@ -553,12 +564,15 @@ public final class PeerChannel implements AutoCloseable {
 					"Incoming ANSWER missing ICE credentials or certificate fingerprint"));
 			return;
 		}
-		if (answer.getAlpn() != null) {
-			negotiatedAlpn = answer.getAlpn();
+		String remoteAlpn = answer.getAlpn();
+		if (remoteAlpn != null && !remoteAlpn.equals(config.getAlpn())) {
+			failChannel(new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+					"Incompatible remote ALPN '" + remoteAlpn + "' (expected '" + config.getAlpn() + "')"));
+			return;
 		}
 		remoteCertFingerprint = remoteFp;
 		try {
-			quicConfig = buildQuicConfig(remoteFp, negotiatedAlpn);
+			quicConfig = buildQuicConfig(remoteFp, config.getAlpn());
 		} catch (RuntimeException e) {
 			failChannel(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 					"Failed to configure QUIC TLS context: " + e.getMessage(), e));
@@ -650,13 +664,19 @@ public final class PeerChannel implements AutoCloseable {
 			List<ResolvedIceServer> resolved = new ArrayList<>(servers.size());
 			for (IceServer server : servers) {
 				try {
-					InetAddress addr = InetAddress.getByName(server.getHost());
-					InetSocketAddress serverAddr = new InetSocketAddress(addr, server.getPort());
-					InetAddress outboundIp = null;
-					if (server.isTurn()) {
-						outboundIp = selectOutboundLocalIp(serverAddr, hostIps);
+					InetAddress[] addrs = InetAddress.getAllByName(server.getHost());
+					Set<InetAddress> unique = new LinkedHashSet<>();
+					for (InetAddress raw : addrs) {
+						unique.add(stripScopeId(raw));
 					}
-					resolved.add(new ResolvedIceServer(server, serverAddr, outboundIp));
+					for (InetAddress addr : unique) {
+						InetSocketAddress serverAddr = new InetSocketAddress(addr, server.getPort());
+						InetAddress outboundIp = null;
+						if (server.isTurn()) {
+							outboundIp = selectOutboundLocalIp(serverAddr, hostIps);
+						}
+						resolved.add(new ResolvedIceServer(server, serverAddr, outboundIp));
+					}
 				} catch (UnknownHostException e) {
 					log.warn("Failed to resolve ICE server host '{}': {}", server.getHost(), e.getMessage());
 				}
@@ -696,19 +716,20 @@ public final class PeerChannel implements AutoCloseable {
 		allBindings.addAll(hostBindFutures);
 		allBindings.addAll(turnUdpBindFutures);
 
-		Future.all(allBindings).onComplete(ar -> runOnChannelContext(() -> {
+		Future.join(allBindings).onComplete(ar -> runOnChannelContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
-				return;
-			}
-			if (ar.failed()) {
-				failChannel(new ChannelException(ChannelException.ErrorCode.IO_ERROR,
-						"Failed to bind local UDP sockets: " + ar.cause().getMessage(), ar.cause()));
 				return;
 			}
 
 			List<LocalSocket> localSockets = new ArrayList<>(hostBindFutures.size());
-			for (Future<InetSocketAddress> f : hostBindFutures) {
-				localSockets.add(new LocalSocket(TransportType.UDP, f.result()));
+			for (int i = 0; i < hostBindFutures.size(); i++) {
+				Future<InetSocketAddress> f = hostBindFutures.get(i);
+				if (f.succeeded()) {
+					localSockets.add(new LocalSocket(TransportType.UDP, f.result()));
+				} else {
+					log.warn("Skipping host UDP bind on {}: {}",
+							discovery.hostIps.get(i).getHostAddress(), f.cause().getMessage());
+				}
 			}
 
 			List<StunServer> stunServers = new ArrayList<>();
@@ -720,19 +741,27 @@ public final class PeerChannel implements AutoCloseable {
 				} else {
 					String user = rs.server.getUsername();
 					String pass = rs.server.getPassword();
-					if (user == null || pass == null) {
-						continue;
-					}
 					boolean isV4 = rs.serverAddress.getAddress() instanceof Inet4Address;
 					boolean isV6 = rs.serverAddress.getAddress() instanceof Inet6Address;
 					if (rs.server.getTransport() == TransportType.UDP) {
 						if (rs.outboundIp == null) {
 							continue;
 						}
-						InetSocketAddress turnLocalAddr = turnUdpBindFutures.get(turnUdpIdx++).result();
-						turnServers.add(TurnServer.builder(TransportType.UDP, turnLocalAddr,
+						Future<InetSocketAddress> turnBind = turnUdpBindFutures.get(turnUdpIdx++);
+						if (user == null || pass == null) {
+							continue;
+						}
+						if (turnBind.failed()) {
+							log.warn("Skipping TURN-UDP bind on {} for {}: {}",
+									rs.outboundIp.getHostAddress(), rs.serverAddress, turnBind.cause().getMessage());
+							continue;
+						}
+						turnServers.add(TurnServer.builder(TransportType.UDP, turnBind.result(),
 								rs.serverAddress, user, pass).ipv4(isV4).ipv6(isV6).build());
 					} else if (rs.server.getTransport() == TransportType.TCP && rs.outboundIp != null) {
+						if (user == null || pass == null) {
+							continue;
+						}
 						InetSocketAddress tcpLocalHint = new InetSocketAddress(rs.outboundIp, 0);
 						turnServers.add(TurnServer.builder(TransportType.TCP, tcpLocalHint,
 								rs.serverAddress, user, pass).ipv4(isV4).ipv6(isV6).build());
@@ -741,8 +770,9 @@ public final class PeerChannel implements AutoCloseable {
 			}
 
 			if (localSockets.isEmpty() && turnServers.isEmpty()) {
+				Throwable cause = ar.failed() ? ar.cause() : null;
 				failChannel(new ChannelException(ChannelException.ErrorCode.ICE_FAILED,
-						"No host UDP sockets or TURN servers available for ICE gathering"));
+						"No host UDP sockets or TURN servers available for ICE gathering", cause));
 				return;
 			}
 
@@ -859,10 +889,12 @@ public final class PeerChannel implements AutoCloseable {
 		try {
 			long now = nowNanos();
 			int safety = 0;
+			boolean sawWaitUntil = false;
 			while (safety++ < 256) {
 				PollEvent event = agent.poll(now);
 				PollEventType type = event.type();
 				if (type == PollEventType.WAIT_UNTIL) {
+					sawWaitUntil = true;
 					scheduleIceTimer(event.waitUntilNanos(), now);
 					break;
 				} else if (type == PollEventType.CLOSED) {
@@ -899,6 +931,9 @@ public final class PeerChannel implements AutoCloseable {
 			if (!disposed) {
 				flushTrickleBatch();
 				drainIceTransmit(agent, nowNanos());
+				if (!sawWaitUntil) {
+					context.runOnContext(v -> driveIce());
+				}
 			}
 		} catch (IceException e) {
 			if (!iceClosing && !disposed) {
@@ -1069,17 +1104,20 @@ public final class PeerChannel implements AutoCloseable {
 				.setConnectTimeout(10_000)
 				.setLocalAddress(from.getAddress().getHostAddress());
 		NetClient client = vertx.createNetClient(opts);
-		netClients.add(client);
+		pendingNetClients.add(client);
 		client.connect(to.getPort(), to.getAddress().getHostAddress()).onComplete(ar -> runOnChannelContext(() -> {
+			pendingNetClients.remove(client);
 			IceAgent agent = iceAgent;
 			if (agent == null || disposed) {
 				if (ar.succeeded()) {
 					ar.result().close();
 				}
+				client.close();
 				return;
 			}
 			if (ar.failed()) {
 				log.debug("TURN TCP connect {} -> {} failed: {}", from, to, ar.cause().getMessage());
+				client.close();
 				agent.allocatedSocket(event.streamId(), event.componentId(), transport,
 						from, to, null, nowNanos());
 				driveIce();
@@ -1089,8 +1127,13 @@ public final class PeerChannel implements AutoCloseable {
 			InetSocketAddress actualLocal = toInetSocketAddress(socket.localAddress());
 			SocketTuple tuple = new SocketTuple(actualLocal, to);
 			tcpSockets.put(tuple, socket);
+			tcpClients.put(tuple, client);
 			socket.handler(buf -> onSocketRecv(TransportType.TCP, to, actualLocal, buf));
-			socket.closeHandler(v -> runOnChannelContext(() -> tcpSockets.remove(tuple)));
+			socket.closeHandler(v -> runOnChannelContext(() -> {
+				tcpSockets.remove(tuple, socket);
+				tcpClients.remove(tuple, client);
+				client.close();
+			}));
 			agent.allocatedSocket(event.streamId(), event.componentId(), transport,
 					from, to, actualLocal, nowNanos());
 			driveIce();
@@ -1102,9 +1145,14 @@ public final class PeerChannel implements AutoCloseable {
 		InetSocketAddress from = event.from();
 		InetSocketAddress to = event.to();
 		if (transport == TransportType.TCP && from != null && to != null) {
-			NetSocket sock = tcpSockets.remove(new SocketTuple(from, to));
+			SocketTuple tuple = new SocketTuple(from, to);
+			NetSocket sock = tcpSockets.remove(tuple);
 			if (sock != null) {
 				sock.close();
+			}
+			NetClient client = tcpClients.remove(tuple);
+			if (client != null) {
+				client.close();
 			}
 		} else if (transport == TransportType.UDP && from != null) {
 			DatagramSocket sock = udpSockets.remove(from);
@@ -1153,49 +1201,56 @@ public final class PeerChannel implements AutoCloseable {
 		if (len == 0) {
 			return;
 		}
-		if (len > iceRxBuf.capacity()) {
-			log.debug("Dropping oversized incoming packet ({} bytes)", len);
+		if (transport == TransportType.UDP && len > iceRxBuf.capacity()) {
+			log.debug("Dropping oversized incoming UDP packet ({} bytes)", len);
 			return;
 		}
 
-		iceRxBuf.clear();
-		iceRxBuf.put(packet.getBytes());
-		iceRxBuf.flip();
-		iceDataBuf.clear();
-
-		RecvResult result;
-		try {
-			result = agent.handleRecv(iceStreamId, iceComponentId, transport,
-					from, local, iceRxBuf, iceDataBuf, nowNanos());
-		} catch (IceException e) {
-			log.debug("ICE handleRecv error: {}", e.getMessage());
-			return;
-		}
-
+		boolean anyIceHandled = false;
 		boolean fedQuic = false;
-		if (result.dataLength() > 0) {
-			iceDataBuf.flip();
-			fedQuic |= handleIncomingQuicPacket(iceDataBuf);
-		}
-		if (result.hasMoreData()) {
-			while (!disposed) {
-				iceDataBuf.clear();
-				PendingPacket pending;
-				try {
-					pending = agent.pollRecv(iceStreamId, iceDataBuf);
-				} catch (IceException e) {
-					log.debug("ICE pollRecv error: {}", e.getMessage());
-					break;
-				}
-				if (pending == null) {
-					break;
-				}
+		int offset = 0;
+		while (offset < len && !disposed) {
+			int chunk = Math.min(len - offset, iceRxBuf.capacity());
+			iceRxBuf.clear();
+			iceRxBuf.put(packet.getBytes(offset, offset + chunk));
+			iceRxBuf.flip();
+			iceDataBuf.clear();
+			offset += chunk;
+
+			RecvResult result;
+			try {
+				result = agent.handleRecv(iceStreamId, iceComponentId, transport,
+						from, local, iceRxBuf, iceDataBuf, nowNanos());
+			} catch (IceException e) {
+				log.debug("ICE handleRecv error: {}", e.getMessage());
+				break;
+			}
+
+			if (result.dataLength() > 0) {
 				iceDataBuf.flip();
 				fedQuic |= handleIncomingQuicPacket(iceDataBuf);
 			}
+			if (result.hasMoreData()) {
+				while (!disposed) {
+					iceDataBuf.clear();
+					PendingPacket pending;
+					try {
+						pending = agent.pollRecv(iceStreamId, iceDataBuf);
+					} catch (IceException e) {
+						log.debug("ICE pollRecv error: {}", e.getMessage());
+						break;
+					}
+					if (pending == null) {
+						break;
+					}
+					iceDataBuf.flip();
+					fedQuic |= handleIncomingQuicPacket(iceDataBuf);
+				}
+			}
+			anyIceHandled |= result.handledAsIce();
 		}
 
-		if (result.handledAsIce()) {
+		if (anyIceHandled && !disposed) {
 			driveIce();
 		}
 		if (fedQuic && !disposed) {
@@ -1448,13 +1503,24 @@ public final class PeerChannel implements AutoCloseable {
 				stream.markRemoteFin();
 			}
 		}
+		maybeEvictStream(stream);
 	}
 
 	private void flushAllPendingWrites(Connection conn) {
-		for (PeerStream stream : streams.values()) {
-			if (!stream.pendingWrites.isEmpty()) {
-				flushStreamWrites(conn, stream);
+		if (streamsWithPendingWrites.isEmpty()) {
+			return;
+		}
+		List<Long> pendingIds = new ArrayList<>(streamsWithPendingWrites);
+		for (Long streamId : pendingIds) {
+			if (disposed || state != ChannelState.CONNECTED) {
+				return;
 			}
+			PeerStream stream = streams.get(streamId);
+			if (stream == null || stream.pendingWrites.isEmpty()) {
+				streamsWithPendingWrites.remove(streamId);
+				continue;
+			}
+			flushStreamWrites(conn, stream);
 		}
 	}
 
@@ -1504,11 +1570,26 @@ public final class PeerChannel implements AutoCloseable {
 					stream.localFinSent = true;
 				}
 				stream.pendingWrites.poll();
+				if (stream.pendingWrites.isEmpty()) {
+					streamsWithPendingWrites.remove(stream.getId());
+				}
+				maybeEvictStream(stream);
 				entry.future.complete(null);
 			} else if (written == 0) {
 				// Guard against unexpected zero-progress return on non-empty write.
 				break;
 			}
+		}
+		if (stream.pendingWrites.isEmpty() || stream.writeError != null) {
+			streamsWithPendingWrites.remove(stream.getId());
+		}
+		maybeEvictStream(stream);
+	}
+
+	private void maybeEvictStream(PeerStream stream) {
+		if (stream.isFullyTerminated()) {
+			streams.remove(stream.getId(), stream);
+			streamsWithPendingWrites.remove(stream.getId());
 		}
 	}
 
@@ -1613,17 +1694,23 @@ public final class PeerChannel implements AutoCloseable {
 		}
 
 		if (peerErr != null) {
-			if (peerErr.application && peerErr.code == 0L) {
+			if (peerErr.code == 0L) {
 				initiateGracefulClose(0L, "peer closed", null, false);
 			} else {
 				String reason = new String(peerErr.reason(), StandardCharsets.UTF_8);
-				ChannelException.ErrorCode errCode = (peerErr.application && peerErr.code == APP_ERROR_AUTH_FAILED)
-						? ChannelException.ErrorCode.AUTH_FAILED
-						: ChannelException.ErrorCode.CLOSED;
-				Throwable cause = (errCode == ChannelException.ErrorCode.AUTH_FAILED)
-						? new ChannelException(errCode, peerErr.code,
-								"Peer rejected authentication: " + reason, null)
-						: null;
+				ChannelException cause;
+				if (peerErr.application && peerErr.code == APP_ERROR_AUTH_FAILED) {
+					cause = new ChannelException(ChannelException.ErrorCode.AUTH_FAILED, peerErr.code,
+							"Peer rejected authentication: " + reason, null);
+				} else if (!peerErr.application) {
+					cause = new ChannelException(ChannelException.ErrorCode.QUIC_ERROR, peerErr.code,
+							"Peer closed with QUIC transport error 0x" + Long.toHexString(peerErr.code)
+									+ (reason.isEmpty() ? "" : ": " + reason), null);
+				} else {
+					cause = new ChannelException(ChannelException.ErrorCode.CLOSED, peerErr.code,
+							"Peer closed with application error " + peerErr.code
+									+ (reason.isEmpty() ? "" : ": " + reason), null);
+				}
 				initiateGracefulClose(0L, "peer closed: " + reason, cause, false);
 			}
 			return;
@@ -1666,12 +1753,16 @@ public final class PeerChannel implements AutoCloseable {
 				future.completeExceptionally(stream.writeError);
 				return;
 			}
-			if (stream.localFinSent) {
+			if (stream.localFinQueued || stream.localFinSent) {
 				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Stream " + stream.getId() + " write direction already finished"));
 				return;
 			}
+			if (fin) {
+				stream.localFinQueued = true;
+			}
 			stream.pendingWrites.add(new PeerStream.PendingWrite(data, fin, future));
+			streamsWithPendingWrites.add(stream.getId());
 			flushStreamWrites(conn, stream);
 			driveQuicSend();
 		});
@@ -1682,6 +1773,7 @@ public final class PeerChannel implements AutoCloseable {
 			byte[] buffered = stream.bufferedReads.poll();
 			if (buffered != null) {
 				stream.bufferedReadBytes -= buffered.length;
+				maybeEvictStream(stream);
 				future.complete(buffered);
 				Connection conn = quicConn;
 				if (conn != null && !disposed && state == ChannelState.CONNECTED) {
@@ -1691,10 +1783,12 @@ public final class PeerChannel implements AutoCloseable {
 				return;
 			}
 			if (stream.readError != null) {
+				maybeEvictStream(stream);
 				future.completeExceptionally(stream.readError);
 				return;
 			}
 			if (stream.remoteFinReceived) {
+				maybeEvictStream(stream);
 				future.complete(null);
 				return;
 			}
@@ -1732,8 +1826,10 @@ public final class PeerChannel implements AutoCloseable {
 				}
 				driveQuicSend();
 			}
+			streamsWithPendingWrites.remove(stream.getId());
 			stream.failAll(new ChannelException(ChannelException.ErrorCode.STREAM_RESET, errorCode,
 					"Stream " + stream.getId() + " reset locally (code=" + errorCode + ")", null));
+			maybeEvictStream(stream);
 			future.complete(null);
 		});
 	}
@@ -1881,19 +1977,26 @@ public final class PeerChannel implements AutoCloseable {
 		}
 		tcpSockets.clear();
 
-		for (NetClient client : netClients) {
+		for (NetClient client : tcpClients.values()) {
 			client.close();
 		}
-		netClients.clear();
+		tcpClients.clear();
+
+		for (NetClient client : pendingNetClients) {
+			client.close();
+		}
+		pendingNetClients.clear();
 
 		Throwable cause = terminalCause;
 		ChannelException streamCloseErr = cause instanceof ChannelException
 				? (ChannelException) cause
 				: new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed", cause);
-		for (PeerStream stream : streams.values()) {
+		List<PeerStream> remainingStreams = new ArrayList<>(streams.values());
+		streams.clear();
+		streamsWithPendingWrites.clear();
+		for (PeerStream stream : remainingStreams) {
 			stream.failAll(streamCloseErr);
 		}
-		streams.clear();
 
 		ChannelState finalState = cause != null ? ChannelState.FAILED : ChannelState.CLOSED;
 		if (silentYield) {
