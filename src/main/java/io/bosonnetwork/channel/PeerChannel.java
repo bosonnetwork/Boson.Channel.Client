@@ -485,6 +485,15 @@ public final class PeerChannel implements AutoCloseable {
 		});
 	}
 
+	// Called by PeerChannelManager to discard a newly constructed channel that was never started
+	// (no sockets, timers, or native handles exist yet) without invoking any listener callbacks.
+	void disposeUnusedSilently() {
+		silentYield = true;
+		disposed = true;
+		state = ChannelState.CLOSED;
+		closeFuture.complete(null);
+	}
+
 	// ---- Lifecycle startup & signaling entrypoints (package-private, called by Manager) ----------
 
 	void startOfferer() {

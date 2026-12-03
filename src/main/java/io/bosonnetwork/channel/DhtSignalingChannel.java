@@ -66,7 +66,12 @@ import io.bosonnetwork.ice.CandidateType;
  * plaintext budget.
  *
  * <p>Call {@link #subscribePeer(Id)} for each peer from whom incoming offers or answers are
- * expected.
+ * expected. Outbound sequence numbers use a monotonic epoch-seconds floor (offset from
+ * {@code 2025-01-01T00:00:00Z}) combined with an initial {@link Node#findValue(Id)} lookup so
+ * senders restarting after DHT value expiry exceed a long-running receiver's cached subscription
+ * watermark. If a peer without an epoch floor ever resets its slot to sequence {@code 0}, callers
+ * may explicitly call {@link #unsubscribePeer(Id)}, {@link #resetInboundSequence(Id)}, and
+ * {@link #subscribePeer(Id)} to start a fresh subscription from {@code -1}.
  */
 public final class DhtSignalingChannel implements SignalingChannel, AutoCloseable {
 	private static final Logger log = LoggerFactory.getLogger(DhtSignalingChannel.class);
@@ -84,7 +89,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	private final Map<Id, OutboundSlot> outboundSlots = new ConcurrentHashMap<>();
 	private final Map<Id, Subscription> subscriptions = new ConcurrentHashMap<>();
 	private final Map<Id, CompletableFuture<Void>> pendingSubscriptions = new ConcurrentHashMap<>();
-	private final Map<Id, InboundWatermark> inboundWatermarks = new ConcurrentHashMap<>();
+	private final Map<Id, Integer> highestInboundSeq = new ConcurrentHashMap<>();
 	private volatile boolean closed;
 
 	/**
@@ -174,8 +179,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			Signature.KeyPair inboundSlot = deriveSlotKeyPair(
 					localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
 			Id slotId = Id.of(inboundSlot.publicKey().bytes());
-			InboundWatermark wm = inboundWatermarks.get(remotePeerId);
-			int knownSeq = wm != null ? wm.sequence : -1;
+			int knownSeq = highestInboundSeq.getOrDefault(remotePeerId, -1);
 
 			node.subscribeValue(slotId, knownSeq, value -> onInboundValue(remotePeerId, value))
 					.whenComplete((sub, err) -> {
@@ -236,7 +240,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 */
 	public void resetInboundSequence(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
-		inboundWatermarks.remove(remotePeerId);
+		highestInboundSeq.remove(remotePeerId);
 	}
 
 	@Override
@@ -364,7 +368,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 		subscriptions.clear();
 		pendingSubscriptions.clear();
-		inboundWatermarks.clear();
+		highestInboundSeq.clear();
 		outboundSlots.clear();
 		listeners.clear();
 	}
@@ -383,20 +387,13 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		int seq = value.getSequenceNumber();
-		long msgCreatedAt = message.getCreatedAt();
 		boolean[] accepted = {false};
-		inboundWatermarks.compute(remotePeerId, (id, prev) -> {
-			if (prev != null && seq <= prev.sequence) {
-				// Accept a lower sequence only when a strictly newer createdAt proves a new slot generation
-				// (e.g., an expired DHT slot restarted by a peer without an epoch sequence floor).
-				boolean newerGeneration = msgCreatedAt > 0L && prev.createdAt > 0L && msgCreatedAt > prev.createdAt;
-				if (!newerGeneration) {
-					return prev;
-				}
+		highestInboundSeq.compute(remotePeerId, (id, prev) -> {
+			if (prev != null && seq <= prev) {
+				return prev;
 			}
 			accepted[0] = true;
-			long nextCreatedAt = msgCreatedAt > 0L ? msgCreatedAt : (prev != null ? prev.createdAt : 0L);
-			return new InboundWatermark(seq, nextCreatedAt);
+			return seq;
 		});
 		if (!accepted[0]) {
 			log.debug("Ignoring stale or duplicate DHT signaling value from {} (seq={})", remotePeerId, seq);
@@ -480,16 +477,6 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return i;
 		}
 		return -1;
-	}
-
-	private static final class InboundWatermark {
-		final int sequence;
-		final long createdAt;
-
-		InboundWatermark(int sequence, long createdAt) {
-			this.sequence = sequence;
-			this.createdAt = createdAt;
-		}
 	}
 
 	private static final class OutboundSlot {

@@ -1165,6 +1165,140 @@ class PeerChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void serializesDistinctInboundOffersAndDisposesUnusedChannelsSilently() throws Exception {
+		Id aliceId = Id.random();
+		Id bobId = Id.random();
+
+		// 1. Verify disposeUnusedSilently() invokes no listener callbacks at all.
+		AtomicInteger spuriousCallbacks = new AtomicInteger();
+		byte[] dummySid = new byte[SignalMessage.SESSION_ID_BYTES];
+		Arrays.fill(dummySid, (byte) 0x19);
+		PeerChannel unused = new PeerChannel(
+				vertx, aliceId, bobId, dummySid, true, 1L, null, loopbackConfig(),
+				new SignalingChannel() {
+					@Override
+					public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+						return CompletableFuture.completedFuture(null);
+					}
+
+					@Override
+					public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+						return () -> {};
+					}
+				},
+				() -> CompletableFuture.completedFuture(List.of()),
+				new PeerChannelListener() {
+					@Override
+					public void onStateChanged(PeerChannel channel, ChannelState state) {
+						spuriousCallbacks.incrementAndGet();
+					}
+
+					@Override
+					public void onClosed(PeerChannel channel, Throwable cause) {
+						spuriousCallbacks.incrementAndGet();
+					}
+				},
+				ch -> spuriousCallbacks.incrementAndGet());
+		unused.disposeUnusedSilently();
+		Thread.sleep(50);
+		assertEquals(0, spuriousCallbacks.get(),
+				"disposeUnusedSilently() must not invoke onStateChanged, onClosed, or onTerminateCallback");
+
+		// 2. Two distinct concurrent inbound OFFERs from the same peer are serialized so ANSWER #2
+		//    is never published while inbound handshake #1 is still pending.
+		List<BiConsumer<Id, SignalMessage>> aliceListeners = new CopyOnWriteArrayList<>();
+		List<BiConsumer<Id, SignalMessage>> bobListeners = new CopyOnWriteArrayList<>();
+		List<SignalMessage> bobAnswers = new CopyOnWriteArrayList<>();
+		AtomicInteger connectedBeforeSecondAnswer = new AtomicInteger();
+		AtomicInteger bobConnectedCount = new AtomicInteger();
+		java.util.concurrent.ExecutorService deliveryExec = java.util.concurrent.Executors.newSingleThreadExecutor();
+		try {
+			SignalingChannel aliceEndpoint = new SignalingChannel() {
+				@Override
+				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+					byte[] wire = SignalCodec.encode(message);
+					deliveryExec.execute(() -> {
+						SignalMessage decoded = SignalCodec.decode(wire);
+						for (BiConsumer<Id, SignalMessage> l : bobListeners) {
+							l.accept(aliceId, decoded);
+						}
+					});
+					return CompletableFuture.completedFuture(null);
+				}
+
+				@Override
+				public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+					aliceListeners.add(listener);
+					return () -> aliceListeners.remove(listener);
+				}
+			};
+			SignalingChannel bobEndpoint = new SignalingChannel() {
+				@Override
+				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+					if (message.getType() == SignalType.ANSWER) {
+						bobAnswers.add(message);
+						if (bobAnswers.size() == 2) {
+							connectedBeforeSecondAnswer.set(bobConnectedCount.get());
+						}
+					}
+					byte[] wire = SignalCodec.encode(message);
+					deliveryExec.execute(() -> {
+						SignalMessage decoded = SignalCodec.decode(wire);
+						for (BiConsumer<Id, SignalMessage> l : aliceListeners) {
+							l.accept(bobId, decoded);
+						}
+					});
+					return CompletableFuture.completedFuture(null);
+				}
+
+				@Override
+				public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+					bobListeners.add(listener);
+					return () -> bobListeners.remove(listener);
+				}
+			};
+
+			// Two separate Alice managers sharing aliceId simulate a remote peer sending two
+			// distinct OFFERs concurrently without serializing them.
+			try (PeerChannelManager aliceMgr1 = PeerChannelManager.builder(vertx, aliceId, aliceEndpoint)
+					.config(loopbackConfig())
+					.build();
+				 PeerChannelManager aliceMgr2 = PeerChannelManager.builder(vertx, aliceId, aliceEndpoint)
+					.config(loopbackConfig())
+					.build();
+				 PeerChannelManager bobMgr = PeerChannelManager.builder(vertx, bobId, bobEndpoint)
+					.config(loopbackConfig())
+					.incomingHandler((from, offer) -> new PeerChannelListener() {
+						@Override
+						public void onStateChanged(PeerChannel channel, ChannelState state) {
+							if (state == ChannelState.CONNECTED) {
+								bobConnectedCount.incrementAndGet();
+							}
+						}
+					})
+					.build()) {
+
+				CompletableFuture<PeerChannel> ch1Fut = aliceMgr1.openChannel(bobId, new PeerChannelListener() {});
+				CompletableFuture<PeerChannel> ch2Fut = aliceMgr2.openChannel(bobId, new PeerChannelListener() {});
+
+				PeerChannel ch1 = ch1Fut.get(20, TimeUnit.SECONDS);
+				PeerChannel ch2 = ch2Fut.get(20, TimeUnit.SECONDS);
+				assertEquals(ChannelState.CONNECTED, ch1.getState());
+				assertEquals(ChannelState.CONNECTED, ch2.getState());
+				assertEquals(2, bobAnswers.size());
+				assertEquals(1, connectedBeforeSecondAnswer.get(),
+						"Second distinct inbound OFFER must not publish its ANSWER until the first inbound finishes");
+
+				aliceMgr1.closeAll().get(5, TimeUnit.SECONDS);
+				aliceMgr2.closeAll().get(5, TimeUnit.SECONDS);
+				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+		} finally {
+			deliveryExec.shutdownNow();
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static CompletableFuture<byte[]> readAllStream(PeerStream stream) {
