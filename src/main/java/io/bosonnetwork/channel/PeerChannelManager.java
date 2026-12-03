@@ -157,7 +157,7 @@ public final class PeerChannelManager implements AutoCloseable {
 			if (startSingleOutbound(current)) {
 				return;
 			}
-			QueuedInboundOffer nextInbound = null;
+			PromotedInbound nextInbound = null;
 			synchronized (negotiationLock) {
 				PeerNegotiationState state = negotiationsByPeer.get(remotePeerId);
 				if (state == null) {
@@ -170,14 +170,14 @@ public final class PeerChannelManager implements AutoCloseable {
 				}
 				current = null;
 				if (!closed && !state.outboundActive && !state.inboundActive) {
-					if (!state.inboundQueue.isEmpty()) {
-						nextInbound = state.inboundQueue.pollFirst();
-						state.inboundActive = true;
-					} else if (!state.outboundQueue.isEmpty()) {
-						state.outboundActive = true;
-						current = state.outboundQueue.peekFirst();
-					} else {
-						negotiationsByPeer.remove(remotePeerId);
+					nextInbound = promoteNextInboundLocked(state);
+					if (nextInbound == null) {
+						if (!state.outboundQueue.isEmpty()) {
+							state.outboundActive = true;
+							current = state.outboundQueue.peekFirst();
+						} else {
+							negotiationsByPeer.remove(remotePeerId);
+						}
 					}
 				} else if (!state.outboundActive && !state.inboundActive
 						&& state.outboundQueue.isEmpty() && state.inboundQueue.isEmpty()) {
@@ -319,11 +319,21 @@ public final class PeerChannelManager implements AutoCloseable {
 
 		PeerChannel existing = channelsBySession.get(key);
 		if (existing == null) {
+			if (bufferForAdmittingSession(fromPeerId, key, msg)) {
+				return;
+			}
 			if (updateQueuedInboundOffer(fromPeerId, key, msg)) {
 				return;
 			}
-			log.debug("Dropping {} from {} for unknown session", msg.getType(), fromPeerId);
-			return;
+			// Re-check in case the session moved from inboundQueue -> admittingOffers -> channelsBySession.
+			if (bufferForAdmittingSession(fromPeerId, key, msg)) {
+				return;
+			}
+			existing = channelsBySession.get(key);
+			if (existing == null) {
+				log.debug("Dropping {} from {} for unknown session", msg.getType(), fromPeerId);
+				return;
+			}
 		}
 		if (!existing.getRemotePeerId().equals(fromPeerId)) {
 			log.warn("Ignoring {} from unexpected peer {} (expected {})",
@@ -351,19 +361,17 @@ public final class PeerChannelManager implements AutoCloseable {
 		AdmittingOffer mine = new AdmittingOffer(fromPeerId);
 		AdmittingOffer existingAdmitting = admittingOffers.putIfAbsent(key, mine);
 		if (existingAdmitting != null) {
-			synchronized (existingAdmitting) {
-				if (existingAdmitting.peerId.equals(fromPeerId)) {
-					PeerChannel concurrent = channelsBySession.get(key);
-					if (concurrent != null && concurrent.getRemotePeerId().equals(fromPeerId)) {
-						forwardOfferCandidates(concurrent, offer);
-					} else {
-						existingAdmitting.deferred.add(offer);
-					}
+			if (!bufferIntoAdmitting(existingAdmitting, fromPeerId, offer)) {
+				PeerChannel concurrent = channelsBySession.get(key);
+				if (concurrent != null && concurrent.getRemotePeerId().equals(fromPeerId)) {
+					forwardOfferCandidates(concurrent, offer);
 				}
 			}
 			return;
 		}
 
+		boolean inboundReserved = false;
+		boolean inboundHandedOff = false;
 		try {
 			PeerChannel existingAfterClaim = channelsBySession.get(key);
 			if (existingAfterClaim != null) {
@@ -425,21 +433,66 @@ public final class PeerChannelManager implements AutoCloseable {
 				return;
 			}
 
-			if (!admitReservedInboundOffer(fromPeerId, key, offer)) {
+			inboundReserved = true;
+			inboundHandedOff = admitReservedInboundOffer(fromPeerId, key, offer, mine);
+		} finally {
+			finishAdmittingOffer(fromPeerId, key, mine);
+			if (inboundReserved && !inboundHandedOff) {
 				finishInboundNegotiation(fromPeerId);
 			}
-		} finally {
-			List<SignalMessage> extra;
-			synchronized (mine) {
-				admittingOffers.remove(key, mine);
-				extra = mine.deferred.isEmpty() ? List.of() : new ArrayList<>(mine.deferred);
+		}
+	}
+
+	private boolean bufferForAdmittingSession(Id fromPeerId, SessionKey key, SignalMessage msg) {
+		AdmittingOffer admitting = admittingOffers.get(key);
+		if (admitting == null) {
+			return false;
+		}
+		return bufferIntoAdmitting(admitting, fromPeerId, msg);
+	}
+
+	private static boolean bufferIntoAdmitting(AdmittingOffer admitting, Id fromPeerId, SignalMessage msg) {
+		synchronized (admitting) {
+			if (!admitting.peerId.equals(fromPeerId)) {
+				return true;
 			}
-			if (!extra.isEmpty()) {
-				PeerChannel admitted = channelsBySession.get(key);
-				if (admitted != null && admitted.getRemotePeerId().equals(fromPeerId)) {
-					for (SignalMessage dup : extra) {
-						forwardOfferCandidates(admitted, dup);
-					}
+			if (admitting.done) {
+				return false;
+			}
+			if (msg.getType() == SignalType.CLOSE) {
+				admitting.closed = true;
+			}
+			admitting.deferred.add(msg);
+			return true;
+		}
+	}
+
+	private void finishAdmittingOffer(Id fromPeerId, SessionKey key, AdmittingOffer admitting) {
+		List<SignalMessage> extra;
+		synchronized (admitting) {
+			if (admitting.done) {
+				return;
+			}
+			admitting.done = true;
+			admittingOffers.remove(key, admitting);
+			extra = admitting.deferred.isEmpty() ? List.of() : new ArrayList<>(admitting.deferred);
+		}
+		if (extra.isEmpty()) {
+			return;
+		}
+		PeerChannel admitted = channelsBySession.get(key);
+		if (admitted != null && admitted.getRemotePeerId().equals(fromPeerId)) {
+			for (SignalMessage sig : extra) {
+				if (sig.getType() == SignalType.OFFER) {
+					forwardOfferCandidates(admitted, sig);
+				} else {
+					admitted.handleSignal(sig);
+				}
+			}
+		} else {
+			for (SignalMessage sig : extra) {
+				if (sig.getType() == SignalType.CANDIDATES || sig.getType() == SignalType.CLOSE) {
+					updateQueuedInboundOffer(fromPeerId, key, sig);
 				}
 			}
 		}
@@ -486,7 +539,19 @@ public final class PeerChannelManager implements AutoCloseable {
 		return answerer;
 	}
 
-	private boolean admitReservedInboundOffer(Id fromPeerId, SessionKey key, SignalMessage offer) {
+	private void sendRejectionClose(Id fromPeerId, byte[] sessionId) {
+		try {
+			signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
+					.reasonCode(1)
+					.build())
+					.exceptionally(err -> null);
+		} catch (RuntimeException e) {
+			log.debug("Failed to send rejection CLOSE to {}: {}", fromPeerId, e.getMessage());
+		}
+	}
+
+	private boolean admitReservedInboundOffer(Id fromPeerId, SessionKey key,
+			SignalMessage offer, AdmittingOffer admitting) {
 		if (closed || isStaleOffer(offer)) {
 			return false;
 		}
@@ -495,9 +560,7 @@ public final class PeerChannelManager implements AutoCloseable {
 		}
 		if (incomingHandler == null) {
 			log.debug("Rejecting incoming OFFER from {}: no incoming channel handler configured", fromPeerId);
-			signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
-					.reasonCode(1)
-					.build());
+			sendRejectionClose(fromPeerId, offer.getSessionId());
 			return false;
 		}
 
@@ -509,9 +572,16 @@ public final class PeerChannelManager implements AutoCloseable {
 			listener = null;
 		}
 		if (listener == null) {
-			signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, offer.getSessionId())
-					.reasonCode(1)
-					.build());
+			sendRejectionClose(fromPeerId, offer.getSessionId());
+			return false;
+		}
+
+		boolean canceledDuringHandler;
+		synchronized (admitting) {
+			canceledDuringHandler = admitting.closed;
+		}
+		if (canceledDuringHandler) {
+			log.debug("Inbound OFFER from {} was canceled by CLOSE during admission", fromPeerId);
 			return false;
 		}
 
@@ -529,13 +599,40 @@ public final class PeerChannelManager implements AutoCloseable {
 		return false;
 	}
 
-	private void driveInboundNegotiation(QueuedInboundOffer first) {
-		QueuedInboundOffer current = first;
+	private @Nullable PromotedInbound promoteNextInboundLocked(PeerNegotiationState state) {
+		while (!state.inboundQueue.isEmpty()) {
+			QueuedInboundOffer queued = state.inboundQueue.peekFirst();
+			if (queued == null) {
+				return null;
+			}
+			AdmittingOffer admitting = new AdmittingOffer(queued.fromPeerId);
+			if (admittingOffers.putIfAbsent(queued.key, admitting) == null) {
+				state.inboundQueue.pollFirst();
+				state.inboundActive = true;
+				return new PromotedInbound(queued, admitting);
+			}
+			// Another thread is already admitting this exact SessionKey; drop duplicate queue entry.
+			state.inboundQueue.pollFirst();
+		}
+		return null;
+	}
+
+	private void driveInboundNegotiation(PromotedInbound first) {
+		PromotedInbound current = first;
 		while (current != null) {
-			if (admitReservedInboundOffer(current.fromPeerId, current.key, current.offer)) {
+			boolean handedOff = false;
+			try {
+				handedOff = admitReservedInboundOffer(
+						current.queued.fromPeerId, current.queued.key, current.queued.offer, current.admitting);
+			} catch (RuntimeException e) {
+				log.warn("Unexpected error admitting queued offer from {}", current.queued.fromPeerId, e);
+			} finally {
+				finishAdmittingOffer(current.queued.fromPeerId, current.queued.key, current.admitting);
+			}
+			if (handedOff) {
 				return;
 			}
-			Id peerId = current.fromPeerId;
+			Id peerId = current.queued.fromPeerId;
 			PendingOutbound nextOutbound = null;
 			synchronized (negotiationLock) {
 				PeerNegotiationState state = negotiationsByPeer.get(peerId);
@@ -545,14 +642,14 @@ public final class PeerChannelManager implements AutoCloseable {
 				state.inboundActive = false;
 				current = null;
 				if (!closed && !state.outboundActive) {
-					if (!state.inboundQueue.isEmpty()) {
-						current = state.inboundQueue.pollFirst();
-						state.inboundActive = true;
-					} else if (!state.outboundQueue.isEmpty()) {
-						state.outboundActive = true;
-						nextOutbound = state.outboundQueue.peekFirst();
-					} else {
-						negotiationsByPeer.remove(peerId);
+					current = promoteNextInboundLocked(state);
+					if (current == null) {
+						if (!state.outboundQueue.isEmpty()) {
+							state.outboundActive = true;
+							nextOutbound = state.outboundQueue.peekFirst();
+						} else {
+							negotiationsByPeer.remove(peerId);
+						}
 					}
 				} else if (!state.outboundActive && !state.inboundActive
 						&& state.outboundQueue.isEmpty() && state.inboundQueue.isEmpty()) {
@@ -567,7 +664,7 @@ public final class PeerChannelManager implements AutoCloseable {
 	}
 
 	private void finishPendingOutbound(PendingOutbound pending) {
-		QueuedInboundOffer nextInbound = null;
+		PromotedInbound nextInbound = null;
 		PendingOutbound nextOutbound = null;
 		synchronized (negotiationLock) {
 			PeerNegotiationState state = negotiationsByPeer.get(pending.remotePeerId);
@@ -580,14 +677,14 @@ public final class PeerChannelManager implements AutoCloseable {
 				state.outboundActive = false;
 			}
 			if (!closed && !state.outboundActive && !state.inboundActive) {
-				if (!state.inboundQueue.isEmpty()) {
-					nextInbound = state.inboundQueue.pollFirst();
-					state.inboundActive = true;
-				} else if (!state.outboundQueue.isEmpty()) {
-					state.outboundActive = true;
-					nextOutbound = state.outboundQueue.peekFirst();
-				} else {
-					negotiationsByPeer.remove(pending.remotePeerId);
+				nextInbound = promoteNextInboundLocked(state);
+				if (nextInbound == null) {
+					if (!state.outboundQueue.isEmpty()) {
+						state.outboundActive = true;
+						nextOutbound = state.outboundQueue.peekFirst();
+					} else {
+						negotiationsByPeer.remove(pending.remotePeerId);
+					}
 				}
 			} else if (!state.outboundActive && !state.inboundActive
 					&& state.outboundQueue.isEmpty() && state.inboundQueue.isEmpty()) {
@@ -602,7 +699,7 @@ public final class PeerChannelManager implements AutoCloseable {
 	}
 
 	private void finishInboundNegotiation(Id remotePeerId) {
-		QueuedInboundOffer nextInbound = null;
+		PromotedInbound nextInbound = null;
 		PendingOutbound nextOutbound = null;
 		synchronized (negotiationLock) {
 			PeerNegotiationState state = negotiationsByPeer.get(remotePeerId);
@@ -611,14 +708,14 @@ public final class PeerChannelManager implements AutoCloseable {
 			}
 			state.inboundActive = false;
 			if (!closed && !state.outboundActive) {
-				if (!state.inboundQueue.isEmpty()) {
-					nextInbound = state.inboundQueue.pollFirst();
-					state.inboundActive = true;
-				} else if (!state.outboundQueue.isEmpty()) {
-					state.outboundActive = true;
-					nextOutbound = state.outboundQueue.peekFirst();
-				} else {
-					negotiationsByPeer.remove(remotePeerId);
+				nextInbound = promoteNextInboundLocked(state);
+				if (nextInbound == null) {
+					if (!state.outboundQueue.isEmpty()) {
+						state.outboundActive = true;
+						nextOutbound = state.outboundQueue.peekFirst();
+					} else {
+						negotiationsByPeer.remove(remotePeerId);
+					}
 				}
 			} else if (!state.outboundActive && !state.inboundActive
 					&& state.outboundQueue.isEmpty() && state.inboundQueue.isEmpty()) {
@@ -812,9 +909,21 @@ public final class PeerChannelManager implements AutoCloseable {
 	private static final class AdmittingOffer {
 		final Id peerId;
 		final List<SignalMessage> deferred = new ArrayList<>();
+		boolean closed;
+		boolean done;
 
 		AdmittingOffer(Id peerId) {
 			this.peerId = peerId;
+		}
+	}
+
+	private static final class PromotedInbound {
+		final QueuedInboundOffer queued;
+		final AdmittingOffer admitting;
+
+		PromotedInbound(QueuedInboundOffer queued, AdmittingOffer admitting) {
+			this.queued = queued;
+			this.admitting = admitting;
 		}
 	}
 
