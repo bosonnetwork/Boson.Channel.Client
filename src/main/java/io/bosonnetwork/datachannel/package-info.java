@@ -25,20 +25,20 @@
  *
  * <p>Primary entry points:
  * <ul>
- *   <li>{@link io.bosonnetwork.channel.PeerChannelManager} -- manages signaling, incoming offers,
+ *   <li>{@link io.bosonnetwork.datachannel.PeerChannelManager} -- manages signaling, incoming offers,
  *       glare resolution, and opening channels to remote peers.</li>
- *   <li>{@link io.bosonnetwork.channel.PeerChannel} -- an active ICE + QUIC peer connection
- *       providing multiplexed streams ({@link io.bosonnetwork.channel.PeerStream}) and unreliable
+ *   <li>{@link io.bosonnetwork.datachannel.PeerChannel} -- an active ICE + QUIC peer connection
+ *       providing multiplexed streams ({@link io.bosonnetwork.datachannel.PeerStream}) and unreliable
  *       QUIC datagrams.</li>
- *   <li>{@link io.bosonnetwork.channel.SignalingChannel} and
- *       {@link io.bosonnetwork.channel.DhtSignalingChannel} -- pluggable signaling SPI and
+ *   <li>{@link io.bosonnetwork.datachannel.SignalingChannel} and
+ *       {@link io.bosonnetwork.datachannel.DhtSignalingChannel} -- pluggable signaling SPI and
  *       DHT-subscription reference adapter using compact CBOR messages.</li>
- *   <li>{@link io.bosonnetwork.channel.IceServerProvider} and
- *       {@link io.bosonnetwork.channel.TurnCredentialFetcher} -- STUN/TURN server discovery via
+ *   <li>{@link io.bosonnetwork.datachannel.IceServerProvider} and
+ *       {@link io.bosonnetwork.datachannel.TurnCredentialFetcher} -- STUN/TURN server discovery via
  *       the super node's TURN REST credential endpoint.</li>
  * </ul>
  */
 @NullMarked
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import org.jspecify.annotations.NullMarked;

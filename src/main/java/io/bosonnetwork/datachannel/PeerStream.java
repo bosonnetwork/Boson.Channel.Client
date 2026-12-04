@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import java.util.ArrayDeque;
 import java.util.Deque;

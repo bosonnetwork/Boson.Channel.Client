@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -75,7 +75,7 @@ class SignalCodecTest {
 				.certFingerprint(fp)
 				.candidates(cands)
 				.endOfCandidates(true)
-				.alpn("boson-ch/1")
+				.alpn("boson-dc/1")
 				.tieBreaker(0x0102030405060708L)
 				.build();
 
@@ -97,7 +97,7 @@ class SignalCodecTest {
 		SignalMessage answer = SignalMessage.builder(SignalType.ANSWER, sessionId)
 				.iceCredentials("ansUfrag", "ansPassword01234567890123")
 				.certFingerprint(fp)
-				.alpn("boson-ch/1")
+				.alpn("boson-dc/1")
 				.build();
 		assertEquals(answer, SignalCodec.decode(SignalCodec.encode(answer)));
 

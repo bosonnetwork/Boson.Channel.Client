@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -76,8 +76,8 @@ import io.bosonnetwork.ice.CandidateType;
 public final class DhtSignalingChannel implements SignalingChannel, AutoCloseable {
 	private static final Logger log = LoggerFactory.getLogger(DhtSignalingChannel.class);
 
-	private static final byte[] SLOT_NONCE_PREFIX = "boson:channel:dht-slot-nonce:v1:".getBytes(StandardCharsets.US_ASCII);
-	private static final byte[] SLOT_PLAINTEXT = "boson:channel:dht-slot:v1".getBytes(StandardCharsets.US_ASCII);
+	private static final byte[] SLOT_NONCE_PREFIX = "boson:datachannel:dht-slot-nonce:v1:".getBytes(StandardCharsets.US_ASCII);
+	private static final byte[] SLOT_PLAINTEXT = "boson:datachannel:dht-slot:v1".getBytes(StandardCharsets.US_ASCII);
 	private static final int MAX_PLAINTEXT_BYTES = Value.MAX_ENCRYPTED_DATA_BYTES - CryptoBox.MAC_BYTES;
 	// 2025-01-01T00:00:00Z epoch offset for monotonic DHT sequence floors (fits in signed 32-bit int until 2093).
 	static final long SEQUENCE_EPOCH_SECONDS = 1_735_689_600L;
