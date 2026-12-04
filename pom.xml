@@ -12,26 +12,26 @@
     </parent>
 
     <groupId>io.bosonnetwork</groupId>
-    <artifactId>boson-channel</artifactId>
+    <artifactId>boson-datachannel</artifactId>
     <version>3.2.2-SNAPSHOT</version>
     <packaging>jar</packaging>
 
-    <name>Boson Channel</name>
+    <name>Boson DataChannel</name>
     <description>
         End-to-end encrypted peer-to-peer QUIC-over-ICE data channel client for the Boson network.
     </description>
-    <url>https://github.com/bosonnetwork/Boson.Channel.Client</url>
+    <url>https://github.com/bosonnetwork/Boson.DataChannel.Client</url>
 
     <properties>
         <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
              (see the `nullaway` profile in boson-parent); this narrows the checked packages. -->
-        <nullaway.annotatedPackages>io.bosonnetwork.channel</nullaway.annotatedPackages>
+        <nullaway.annotatedPackages>io.bosonnetwork.datachannel</nullaway.annotatedPackages>
     </properties>
 
     <licenses>
         <license>
             <name>MIT License</name>
-            <url>https://github.com/bosonnetwork/Boson.Channel.Client/blob/master/LICENSE</url>
+            <url>https://github.com/bosonnetwork/Boson.DataChannel.Client/blob/master/LICENSE</url>
             <distribution>repo</distribution>
         </license>
     </licenses>
@@ -54,9 +54,9 @@
     </developers>
 
     <scm>
-        <connection>scm:git:git@github.com:bosonnetwork/Boson.Channel.Client.git</connection>
-        <developerConnection>scm:git:git@github.com:bosonnetwork/Boson.Channel.Client.git</developerConnection>
-        <url>git@github.com:bosonnetwork/Boson.Channel.Client.git</url>
+        <connection>scm:git:git@github.com:bosonnetwork/Boson.DataChannel.Client.git</connection>
+        <developerConnection>scm:git:git@github.com:bosonnetwork/Boson.DataChannel.Client.git</developerConnection>
+        <url>git@github.com:bosonnetwork/Boson.DataChannel.Client.git</url>
     </scm>
 
     <dependencyManagement>

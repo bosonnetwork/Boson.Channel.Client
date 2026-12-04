@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import java.net.InetSocketAddress;
 import java.net.MalformedURLException;

@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -48,8 +48,8 @@ public final class SignalMessage {
 	/** Fixed SHA-256 certificate fingerprint length in bytes. */
 	public static final int FINGERPRINT_BYTES = 32;
 
-	/** Default QUIC ALPN protocol identifier for BosonChannel. */
-	public static final String DEFAULT_ALPN = "boson-ch/1";
+	/** Default QUIC ALPN protocol identifier for Boson DataChannel. */
+	public static final String DEFAULT_ALPN = "boson-dc/1";
 
 	private final int version;
 	private final SignalType type;

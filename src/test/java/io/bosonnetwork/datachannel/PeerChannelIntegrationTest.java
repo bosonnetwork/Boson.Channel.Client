@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -196,12 +196,12 @@ class PeerChannelIntegrationTest {
 			PeerStream bidi = aliceCh.openStream().get(5, TimeUnit.SECONDS);
 			assertTrue(bidi.isBidirectional());
 			assertTrue(bidi.isLocalInitiated());
-			byte[] req = "hello-boson-channel".getBytes(StandardCharsets.UTF_8);
+			byte[] req = "hello-boson-datachannel".getBytes(StandardCharsets.UTF_8);
 			bidi.write(req, true).get(5, TimeUnit.SECONDS);
 
 			assertArrayEquals(req, bobBidiReceived.get(5, TimeUnit.SECONDS));
 			byte[] reply = readAllStream(bidi).get(5, TimeUnit.SECONDS);
-			assertEquals("echo:hello-boson-channel", new String(reply, StandardCharsets.UTF_8));
+			assertEquals("echo:hello-boson-datachannel", new String(reply, StandardCharsets.UTF_8));
 			assertNull(bidi.read().get(5, TimeUnit.SECONDS));
 
 			// Unidirectional stream Bob -> Alice
@@ -1771,7 +1771,7 @@ class PeerChannelIntegrationTest {
 		private final DatagramSocket relaySocket;
 		private final InetSocketAddress relayAddr;
 		private final String realm;
-		private final String nonce = "boson-channel-test-nonce";
+		private final String nonce = "boson-datachannel-test-nonce";
 		private final byte[] key;
 
 		private final AtomicReference<InetSocketAddress> allocatedClient = new AtomicReference<>();

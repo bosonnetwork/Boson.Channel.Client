@@ -1,9 +1,9 @@
-# Boson Channel
+# Boson DataChannel
 
 End-to-end encrypted peer-to-peer QUIC-over-ICE data channel client for the
 [Boson Network](https://github.com/bosonnetwork) (Java 17+ and Android API 33+).
 
-`boson-channel` establishes direct or TURN-relayed ICE sessions between two Boson peers and
+`boson-datachannel` establishes direct or TURN-relayed ICE sessions between two Boson peers and
 multiplexes reliable ordered QUIC streams and unreliable low-latency QUIC datagrams directly over
 the negotiated transport path.
 
@@ -54,9 +54,9 @@ the negotiated transport path.
 
 ## Dependency
 
-Published under `io.bosonnetwork:boson-channel` (Java 17+, Android API 33+).
+Published under `io.bosonnetwork:boson-datachannel` (Java 17+, Android API 33+).
 
-`boson-channel` depends only on the API artifacts of `boson-quiche` and `boson-ice`. Applications
+`boson-datachannel` depends only on the API artifacts of `boson-quiche` and `boson-ice`. Applications
 must include the matching native runtime artifacts for their target platform.
 
 **Maven (desktop JVM)**
@@ -64,7 +64,7 @@ must include the matching native runtime artifacts for their target platform.
 ```xml
 <dependency>
     <groupId>io.bosonnetwork</groupId>
-    <artifactId>boson-channel</artifactId>
+    <artifactId>boson-datachannel</artifactId>
     <version>3.2.2-SNAPSHOT</version>
 </dependency>
 
@@ -89,7 +89,7 @@ must include the matching native runtime artifacts for their target platform.
 **Gradle (Android API 33+)**
 
 ```kotlin
-implementation("io.bosonnetwork:boson-channel:3.2.2-SNAPSHOT")
+implementation("io.bosonnetwork:boson-datachannel:3.2.2-SNAPSHOT")
 runtimeOnly("io.bosonnetwork:boson-quiche-android:0.30.1.2-SNAPSHOT")
 runtimeOnly("io.bosonnetwork:boson-ice-android:0.4.3.1-SNAPSHOT")
 ```
@@ -186,7 +186,7 @@ channel.close(0L, "done").join();
 From the parent `Boson/` reactor (with `boson-quiche` and `boson-ice` snapshots installed locally):
 
 ```sh
-mvn -f ../pom.xml -pl clients/channel verify -Dgpg.skip=true
+mvn -pl clients/data-channel -am verify -Dgpg.skip=true
 ```
 
 Surefire runs with `-Xcheck:jni` enabled and covers:

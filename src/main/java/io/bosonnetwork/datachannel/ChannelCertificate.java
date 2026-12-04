@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 
-package io.bosonnetwork.channel;
+package io.bosonnetwork.datachannel;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -51,7 +51,7 @@ import io.bosonnetwork.crypto.Signature;
  */
 public final class ChannelCertificate {
 	private static final String DEFAULT_IP_SAN = "127.0.0.1";
-	private static final String DEFAULT_HOST_SAN = "boson-channel.local";
+	private static final String DEFAULT_HOST_SAN = "boson-datachannel.local";
 
 	private final String certPem;
 	private final String privateKeyPem;
